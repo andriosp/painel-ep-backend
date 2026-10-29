@@ -1,3 +1,5 @@
+import time
+
 def _pct(realizado, meta):
     return (realizado / meta * 100) if meta else 0
 
@@ -993,7 +995,19 @@ async def montar_preview_relatorio_executivo(conn, filtros, opcoes):
     FROM realizado, meta, turmas
     """
 
+    inicio_consolidacao = time.perf_counter()
+
     row = await conn.fetchrow(sql, *params)
+
+    tempo_consolidacao = time.perf_counter() - inicio_consolidacao
+
+    print(
+        f"[PERFORMANCE] Consulta consolidação: "
+        f"{tempo_consolidacao:.3f} segundos | "
+        f"Programa: {filtros.programa} | "
+        f"UO: {filtros.uo or 'TODAS'}",
+        flush=True
+    )
 
     matriculas_real = float(row["matriculas_real"] or 0)
     matriculas_meta = float(row["matriculas_meta"] or 0)
@@ -1153,9 +1167,21 @@ async def montar_preview_relatorio_executivo(conn, filtros, opcoes):
         ORDER BY m.mes
     """
 
+    inicio_evolucao = time.perf_counter()
+
     evolucao_rows = await conn.fetch(
         sql_evolucao,
         *params
+    )
+
+    tempo_evolucao = time.perf_counter() - inicio_evolucao
+
+    print(
+        f"[PERFORMANCE] Consulta evolução mensal: "
+        f"{tempo_evolucao:.3f} segundos | "
+        f"Programa: {filtros.programa} | "
+        f"UO: {filtros.uo or 'TODAS'}",
+        flush=True
     )
 
     evolucao_mensal = {
@@ -1536,7 +1562,19 @@ async def montar_preview_relatorio_executivo(conn, filtros, opcoes):
     ORDER BY bm.modalidade
     """
 
+    inicio_modalidades = time.perf_counter()
+
     modalidades_rows = await conn.fetch(sql_modalidades, *params)
+
+    tempo_modalidades = time.perf_counter() - inicio_modalidades
+
+    print(
+        f"[PERFORMANCE] Consulta modalidades: "
+        f"{tempo_modalidades:.3f} segundos | "
+        f"Programa: {filtros.programa} | "
+        f"UO: {filtros.uo or 'TODAS'}",
+        flush=True
+    )
 
     desempenho_modalidades = []
 
@@ -3474,6 +3512,313 @@ async def montar_preview_relatorio_turmas_detalhadas(
 
     return preview
 
+async def consultar_desempenho_programa_agrupado(conn, filtros):
+    """
+    Consulta agrupada dos indicadores por programa, UO e modalidade.
+
+    Preserva as regras do relatório original:
+    - Ano de referência
+    - Meses selecionados
+    - Programa
+    - Metas do último lote válido
+    - Realizado do período
+    - Metas anuais
+    """
+
+    meses = filtros.meses or list(range(1, 13))
+
+    params = [
+        filtros.ano,
+        meses,
+        filtros.programa,
+    ]
+
+    print(
+        "[PERFORMANCE] Preparando consulta agrupada | "
+        f"Ano: {filtros.ano} | "
+        f"Programa: {filtros.programa} | "
+        f"Meses: {meses}",
+        flush=True
+    )
+
+    sql_metas = """
+        WITH ultimo_lote_planejamento AS (
+            SELECT MAX(ps.lote_id) AS lote_id
+            FROM planejamento_staging ps
+            JOIN planejamento_import_lotes pil
+                ON pil.id = ps.lote_id
+            WHERE ps.flag_valida IS DISTINCT FROM FALSE
+              AND ps.tipo = 'META'
+              AND pil.ano_referencia::integer = $1
+        ),
+
+        metas_base AS (
+            SELECT
+                u.codigo AS cod_uo,
+                u.nome AS uo,
+                s.nome AS subregiao,
+                r.nome AS regiao,
+                m.codigo AS cod_modalidade,
+                m.nome AS modalidade,
+                UPPER(TRIM(ps.conta)) AS conta,
+
+                (
+                    CASE WHEN 1 = ANY($2::int[]) THEN COALESCE(ps.jan, 0) ELSE 0 END +
+                    CASE WHEN 2 = ANY($2::int[]) THEN COALESCE(ps.fev, 0) ELSE 0 END +
+                    CASE WHEN 3 = ANY($2::int[]) THEN COALESCE(ps.mar, 0) ELSE 0 END +
+                    CASE WHEN 4 = ANY($2::int[]) THEN COALESCE(ps.abr, 0) ELSE 0 END +
+                    CASE WHEN 5 = ANY($2::int[]) THEN COALESCE(ps.mai, 0) ELSE 0 END +
+                    CASE WHEN 6 = ANY($2::int[]) THEN COALESCE(ps.jun, 0) ELSE 0 END +
+                    CASE WHEN 7 = ANY($2::int[]) THEN COALESCE(ps.jul, 0) ELSE 0 END +
+                    CASE WHEN 8 = ANY($2::int[]) THEN COALESCE(ps.ago, 0) ELSE 0 END +
+                    CASE WHEN 9 = ANY($2::int[]) THEN COALESCE(ps.set_, 0) ELSE 0 END +
+                    CASE WHEN 10 = ANY($2::int[]) THEN COALESCE(ps.out_, 0) ELSE 0 END +
+                    CASE WHEN 11 = ANY($2::int[]) THEN COALESCE(ps.nov, 0) ELSE 0 END +
+                    CASE WHEN 12 = ANY($2::int[]) THEN COALESCE(ps.dez, 0) ELSE 0 END
+                ) AS meta_periodo,
+
+                (
+                    COALESCE(ps.jan, 0) +
+                    COALESCE(ps.fev, 0) +
+                    COALESCE(ps.mar, 0) +
+                    COALESCE(ps.abr, 0) +
+                    COALESCE(ps.mai, 0) +
+                    COALESCE(ps.jun, 0) +
+                    COALESCE(ps.jul, 0) +
+                    COALESCE(ps.ago, 0) +
+                    COALESCE(ps.set_, 0) +
+                    COALESCE(ps.out_, 0) +
+                    COALESCE(ps.nov, 0) +
+                    COALESCE(ps.dez, 0)
+                ) AS meta_anual
+
+            FROM planejamento_staging ps
+            JOIN ultimo_lote_planejamento ul
+                ON ul.lote_id = ps.lote_id
+            JOIN uo u
+                ON u.codigo::text = ps.cod_uo_raw::text
+            LEFT JOIN subregioes s
+                ON s.codigo = u.cod_subregiao
+            LEFT JOIN regioes r
+                ON r.codigo = s.codigo_regiao
+            JOIN modalidade m
+                ON m.codigo::text = ps.cod_modalidade_raw::text
+
+            WHERE ps.flag_valida IS DISTINCT FROM FALSE
+              AND ps.tipo = 'META'
+              AND UPPER(TRIM(ps.programa_raw)) =
+                  UPPER(TRIM($3::text))
+        )
+
+        SELECT
+            cod_uo,
+            uo,
+            subregiao,
+            regiao,
+            cod_modalidade,
+            modalidade,
+
+            COALESCE(SUM(meta_periodo) FILTER (
+                WHERE conta = 'MATRÍCULAS'
+            ), 0) AS matriculas_meta_periodo,
+
+            COALESCE(SUM(meta_anual) FILTER (
+                WHERE conta = 'MATRÍCULAS'
+            ), 0) AS matriculas_meta_anual,
+
+            COALESCE(SUM(meta_periodo) FILTER (
+                WHERE conta = 'HORA-ALUNO'
+            ), 0) AS ha_meta_periodo,
+
+            COALESCE(SUM(meta_anual) FILTER (
+                WHERE conta = 'HORA-ALUNO'
+            ), 0) AS ha_meta_anual,
+
+            COALESCE(SUM(meta_periodo) FILTER (
+                WHERE conta = 'RECEITAS CORRENTES'
+            ), 0) AS receita_meta_periodo,
+
+            COALESCE(SUM(meta_anual) FILTER (
+                WHERE conta = 'RECEITAS CORRENTES'
+            ), 0) AS receita_meta_anual
+
+        FROM metas_base
+
+        GROUP BY
+            cod_uo,
+            uo,
+            subregiao,
+            regiao,
+            cod_modalidade,
+            modalidade
+
+        ORDER BY uo, modalidade
+    """
+
+    inicio = time.perf_counter()
+
+    metas_rows = await conn.fetch(sql_metas, *params)
+
+    duracao = time.perf_counter() - inicio
+
+    print(
+        f"[PERFORMANCE] Metas agrupadas: {duracao:.3f} segundos | "
+        f"Registros: {len(metas_rows)}",
+        flush=True
+    )
+
+    sql_realizados = """
+        WITH ofertas_base AS (
+            SELECT DISTINCT
+                o.codigo,
+                o.cod_uo,
+                o.cod_modalidade
+            FROM ofertas_programas o
+            JOIN programas p
+                ON p.codigo = o.cod_programa
+            WHERE o.ano = $1
+              AND UPPER(TRIM(p.nome_programa)) =
+                  UPPER(TRIM($3::text))
+        )
+        SELECT
+            u.codigo AS cod_uo,
+            u.nome AS uo,
+            s.nome AS subregiao,
+            rg.nome AS regiao,
+            m.codigo AS cod_modalidade,
+            m.nome AS modalidade,
+
+            COALESCE(SUM(rp.matriculas_real), 0)
+                AS matriculas_real,
+
+            COALESCE(SUM(rp.ha_real), 0)
+                AS ha_real,
+
+            COALESCE(SUM(rp.receita_real), 0)
+                AS receita_real
+
+        FROM realizado_programas rp
+        JOIN ofertas_base ob
+            ON ob.codigo = rp.cod_oferta
+        JOIN uo u
+            ON u.codigo = ob.cod_uo
+        LEFT JOIN subregioes s
+            ON s.codigo = u.cod_subregiao
+        LEFT JOIN regioes rg
+            ON rg.codigo = s.codigo_regiao
+        JOIN modalidade m
+            ON m.codigo = ob.cod_modalidade
+
+        WHERE rp.ano = $1
+          AND rp.mes = ANY($2::int[])
+
+        GROUP BY
+            u.codigo,
+            u.nome,
+            s.nome,
+            rg.nome,
+            m.codigo,
+            m.nome
+
+        ORDER BY u.nome, m.nome
+    """
+
+    inicio = time.perf_counter()
+
+    realizados_rows = await conn.fetch(
+        sql_realizados,
+        *params
+    )
+
+    duracao = time.perf_counter() - inicio
+
+    print(
+        f"[PERFORMANCE] Realizados agrupados: "
+        f"{duracao:.3f} segundos | "
+        f"Registros: {len(realizados_rows)}",
+        flush=True
+    )
+
+    # Combina metas e realizados por código de UO e modalidade.
+    # Preserva registros existentes em apenas uma das consultas.
+
+    resultados = {}
+
+    campos_meta = (
+        "matriculas_meta_periodo",
+        "matriculas_meta_anual",
+        "ha_meta_periodo",
+        "ha_meta_anual",
+        "receita_meta_periodo",
+        "receita_meta_anual",
+    )
+
+    campos_realizado = (
+        "matriculas_real",
+        "ha_real",
+        "receita_real",
+    )
+
+    for row in metas_rows:
+        item = dict(row)
+
+        chave = (
+            item["cod_uo"],
+            item["cod_modalidade"],
+        )
+
+        for campo in campos_realizado:
+            item[campo] = 0
+
+        resultados[chave] = item
+
+    for row in realizados_rows:
+        realizado = dict(row)
+
+        chave = (
+            realizado["cod_uo"],
+            realizado["cod_modalidade"],
+        )
+
+        if chave not in resultados:
+            item = realizado.copy()
+
+            for campo in campos_meta:
+                item[campo] = 0
+
+            resultados[chave] = item
+
+        else:
+            for campo in campos_realizado:
+                resultados[chave][campo] = realizado[campo]
+
+    # Mantém somente modalidades com algum indicador diferente de zero,
+    # conforme a regra de exibição da consulta original.
+
+    resultado_final = [
+        item
+        for item in resultados.values()
+        if any(
+            float(item.get(campo, 0) or 0) > 0
+            for campo in campos_meta + campos_realizado
+        )
+    ]
+
+    resultado_final.sort(
+        key=lambda item: (
+            str(item["uo"] or ""),
+            str(item["modalidade"] or ""),
+        )
+    )
+
+    print(
+        f"[PERFORMANCE] Consolidação agrupada: "
+        f"{len(resultado_final)} combinações UO/modalidade",
+        flush=True
+    )
+
+    return resultado_final
+
 async def montar_preview_relatorio_desempenho_programa(
     conn,
     filtros,
@@ -3716,8 +4061,61 @@ async def montar_preview_relatorio_desempenho_programa(
     # ======================================================
 
     desempenho_uos = []
+
     desempenho_programas_detalhado = []
+
     subregioes_detalhadas = {}
+
+    # ======================================================
+    # CONSULTA AGRUPADA DOS INDICADORES POR PROGRAMA
+    # ======================================================
+
+    indicadores_agrupados_por_programa = {}
+
+    for nome_programa_consulta in programas_relatorio:
+
+        filtros_programa = filtros.model_copy(
+            update={
+                "programa": nome_programa_consulta,
+                "uo": None
+            }
+        )
+
+        registros_agrupados = (
+            await consultar_desempenho_programa_agrupado(
+                conn,
+                filtros_programa
+            )
+        )
+
+        chave_programa_consulta = (
+            str(nome_programa_consulta)
+            .strip()
+            .upper()
+        )
+
+        indicadores_agrupados_por_programa[
+            chave_programa_consulta
+        ] = {}
+
+        for registro in registros_agrupados:
+
+            chave_uo = (
+                str(registro["uo"] or "")
+                .strip()
+                .upper()
+            )
+
+            indicadores_agrupados_por_programa[
+                chave_programa_consulta
+            ].setdefault(
+                chave_uo,
+                []
+            ).append(registro)
+
+    # ======================================================
+    # DESEMPENHO POR UO E MODALIDADE
+    # ======================================================
 
     for nome_programa in programas_relatorio:
 
@@ -3740,59 +4138,107 @@ async def montar_preview_relatorio_desempenho_programa(
             # Resultado do período selecionado
             # ----------------------------------------------
 
-            filtros_uo_periodo = filtros.model_copy(
-                update={
-                    "programa": nome_programa,
-                    "uo": nome_uo
-                }
-            )
+            # ----------------------------------------------
+            # Indicadores agrupados da UO
+            # ----------------------------------------------
 
-            preview_uo_periodo = await montar_preview_relatorio_executivo(
-                conn,
-                filtros_uo_periodo,
-                opcoes
+            chave_uo = str(nome_uo or "").strip().upper()
+
+            registros_uo = indicadores_agrupados_por_programa.get(
+                chave_programa,
+                {}
+            ).get(
+                chave_uo,
+                []
             )
 
             subregiao_nome = (
-                preview_uo_periodo.get("subregiao_uo")
+                next(
+                    (
+                        item.get("subregiao")
+                        for item in registros_uo
+                        if item.get("subregiao")
+                    ),
+                    None
+                )
                 or "SUB-REGIÃO NÃO INFORMADA"
             )
 
-            modalidades_periodo = (
-                preview_uo_periodo.get(
-                    "desempenho_modalidades",
-                    []
-                )
-                or []
-            )
-
             # ----------------------------------------------
-            # Meta anual
+            # Resultado do período selecionado
             # ----------------------------------------------
 
-            filtros_uo_anual = filtros.model_copy(
-                update={
-                    "programa": nome_programa,
-                    "uo": nome_uo,
-                    "meses": list(range(1, 13))
+            modalidades_periodo = []
+
+            # ----------------------------------------------
+            # Metas anuais
+            # ----------------------------------------------
+
+            modalidades_anuais = []
+
+            for item in registros_uo:
+
+                modalidade = item.get("modalidade")
+
+                modalidade_anual = {
+                    "modalidade": modalidade,
+                    "matriculas_meta": item.get(
+                        "matriculas_meta_anual", 0
+                    ),
+                    "hora_aluno_meta": item.get(
+                        "ha_meta_anual", 0
+                    ),
+                    "receita_meta": item.get(
+                        "receita_meta_anual", 0
+                    ),
                 }
-            )
 
-            preview_uo_anual = await montar_preview_relatorio_executivo(
-                conn,
-                filtros_uo_anual,
-                opcoes
-            )
+                modalidades_anuais.append(modalidade_anual)
 
-            modalidades_anuais = (
-                preview_uo_anual.get(
-                    "desempenho_modalidades",
-                    []
-                )
-                or []
-            )
+                modalidade_periodo = {
+                    "modalidade": modalidade,
+                    "matriculas_meta": item.get(
+                        "matriculas_meta_periodo", 0
+                    ),
+                    "matriculas_real": item.get(
+                        "matriculas_real", 0
+                    ),
+                    "hora_aluno_meta": item.get(
+                        "ha_meta_periodo", 0
+                    ),
+                    "hora_aluno_real": item.get(
+                        "ha_real", 0
+                    ),
+                    "receita_meta": item.get(
+                        "receita_meta_periodo", 0
+                    ),
+                    "receita_real": item.get(
+                        "receita_real", 0
+                    ),
+                }
 
-            # Facilita a busca da meta anual por modalidade
+                # A consulta original inclui modalidades
+                # com algum indicador positivo no período.
+
+                if any(
+                    float(modalidade_periodo.get(campo, 0) or 0) > 0
+                    for campo in (
+                        "matriculas_meta",
+                        "matriculas_real",
+                        "hora_aluno_meta",
+                        "hora_aluno_real",
+                        "receita_meta",
+                        "receita_real",
+                    )
+                ):
+                    modalidades_periodo.append(
+                        modalidade_periodo
+                    )
+
+            # ----------------------------------------------
+            # Índice das metas anuais por modalidade
+            # ----------------------------------------------
+
             anual_por_modalidade = {
                 str(item.get("modalidade") or "").strip().upper(): item
                 for item in modalidades_anuais
