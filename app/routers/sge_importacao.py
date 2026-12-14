@@ -782,6 +782,22 @@ async def listar_lotes_planejamento(request: Request):
 
     return [dict(r) for r in rows]
 
+@router.get("/importacoes/planejamento/anos")
+async def listar_anos_planejamento(request: Request):
+    pool = request.app.state.pool
+
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT DISTINCT
+                ano_referencia AS ano
+            FROM planejamento_import_lotes
+            WHERE status_processamento = 'processado'
+              AND ano_referencia IS NOT NULL
+            ORDER BY ano_referencia DESC
+        """)
+
+    return [dict(r) for r in rows]
+
 @router.get("/importacoes/planejamento/resumo/{lote_id}")
 async def resumo_lote_planejamento(request: Request, lote_id: int):
     pool = request.app.state.pool
@@ -852,7 +868,7 @@ def normalizar_financiamento_planejamento(v):
     return s
 
 @router.post("/importacoes/planejamento/processar/{lote_id}")
-async def processar_planejamento(request: Request, lote_id: int):
+async def processar_planejamento(request: Request, lote_id: int, simular: bool = False):
     print(f"🚀 INICIANDO PROCESSAMENTO DO PLANEJAMENTO - LOTE {lote_id}", flush=True)
     pool = request.app.state.pool
 
@@ -884,232 +900,359 @@ async def processar_planejamento(request: Request, lote_id: int):
         
         ano_ref = lote["ano_referencia"]
 
-        # limpa dados já processados do ano antes de recriar tudo
-        await conn.execute(
+        # --------------------------------------------------
+        # VALIDACAO PREVIA DO PLANEJAMENTO
+        # Nenhuma exclusao pode ocorrer antes desta etapa.
+        # --------------------------------------------------
+
+        problemas_validacao = []
+
+        linhas_staging = await conn.fetch(
             """
-            DELETE FROM meta_programas
-            WHERE ano = $1
+            SELECT
+                id,
+                linha_numero,
+                cr_raw,
+                cod_uo_raw,
+                tipo,
+                conta,
+                jan, fev, mar, abr, mai, jun,
+                jul, ago, set_, out_, nov, dez
+            FROM planejamento_staging
+            WHERE lote_id = $1
+              AND flag_valida = TRUE
+            ORDER BY id
             """,
-            ano_ref
+            lote_id
         )
 
-        await conn.execute(
-            """
-            DELETE FROM projetado_programas
-            WHERE ano = $1
-            """,
-            ano_ref
-        )
-
-        await conn.execute(
-            """
-            DELETE FROM ofertas_programas
-            WHERE ano = $1
-            """,
-            ano_ref
-        )
-
-        batch_size = 100
-        offset = 0
-        linhas_avaliadas = 0
-        problemas = []
-
-        programas_map = {
-            row["nome_programa"].strip().upper(): row["codigo"]
-            for row in await conn.fetch("SELECT codigo, nome_programa FROM programas")
+        crs_validos = {
+            row["cr"]
+            for row in await conn.fetch(
+                "SELECT cr FROM cr_planejamento"
+            )
         }
 
-        financiamentos_map = {
-            row["nome_financiamento"].strip().upper(): row["codigo"]
-            for row in await conn.fetch("SELECT codigo, nome_financiamento FROM financiamento")
-        }
-
-        cr_map = {
-            row["cr"]: {
-                "cod_programa": row["cod_programa"],
-                "cod_modalidade": row["cod_modalidade"],
-                "cod_formato": row["cod_formato"],
-                "cod_financiamento": row["cod_financiamento"],
-            }
-            for row in await conn.fetch("""
-                SELECT
-                    cr,
-                    cod_programa,
-                    cod_modalidade,
-                    cod_formato,
-                    cod_financiamento
-                FROM cr_planejamento
-            """)
-        }
-
-        cr_uo_set = {
+        vinculos_validos = {
             (row["cr"], row["cod_uo"])
-            for row in await conn.fetch("""
+            for row in await conn.fetch(
+                """
                 SELECT cr, cod_uo
                 FROM cr_planejamento_uo
                 WHERE ativo = TRUE
-            """)
-        }
-
-        ofertas_map = {}
-
-        rows_uo = await conn.fetch(
-            """
-            SELECT codigo
-            FROM uo
-            """
-        )
-
-        uo_map = {
-            str(r["codigo"]).strip(): r["codigo"]
-            for r in rows_uo
-        }
-
-        rows_modalidade = await conn.fetch(
-            """
-            SELECT codigo, UPPER(nome) AS nome
-            FROM modalidade
-            """
-        )
-        modalidade_map = {r["nome"]: r["codigo"] for r in rows_modalidade}
-        print("🔄 Entrando no loop de processamento do planejamento", flush=True)
-        while True:
-            rows = await conn.fetch(
                 """
-                SELECT *
-                FROM planejamento_staging
-                WHERE lote_id = $1
-                  AND flag_valida = TRUE
-                ORDER BY id
-                LIMIT $2 OFFSET $3
-                """,
-                lote_id,
-                batch_size,
-                offset
+            )
+        }
+
+        uos_validas = {
+            row["codigo"]
+            for row in await conn.fetch(
+                "SELECT codigo FROM uo"
+            )
+        }
+
+        contas_validas = {
+            "MATRÍCULAS",
+            "MATRICULAS",
+            "HORA ALUNO",
+            "HORA-ALUNO",
+            "HORA_ALUNO",
+            "RECEITAS CORRENTES",
+            "RECEITA",
+            "RECEITAS",
+            "DESPESAS CORRENTES",
+            "DESPESA",
+            "DESPESAS",
+        }
+
+        tipos_validos = {"META", "PROJETADO"}
+
+        meses_validacao = (
+            "jan", "fev", "mar", "abr", "mai", "jun",
+            "jul", "ago", "set_", "out_", "nov", "dez"
+        )
+
+        for registro in linhas_staging:
+            cr = registro["cr_raw"]
+            linha = registro["linha_numero"]
+
+            if cr not in crs_validos:
+                problemas_validacao.append(
+                    f"Linha {linha}: CR {cr} não cadastrado."
+                )
+                continue
+
+            try:
+                cod_uo = int(float(
+                    str(registro["cod_uo_raw"]).strip()
+                ))
+            except (ValueError, TypeError, OverflowError):
+                problemas_validacao.append(
+                    f"Linha {linha}: código de UO inválido."
+                )
+                continue
+
+            if cod_uo not in uos_validas:
+                problemas_validacao.append(
+                    f"Linha {linha}: UO {cod_uo} não cadastrada."
+                )
+                continue
+
+            if (cr, cod_uo) not in vinculos_validos:
+                problemas_validacao.append(
+                    f"Linha {linha}: vínculo CR–UO inativo ou inexistente."
+                )
+
+            tipo = (registro["tipo"] or "").strip().upper()
+            conta = (registro["conta"] or "").strip().upper()
+
+            if tipo not in tipos_validos:
+                problemas_validacao.append(
+                    f"Linha {linha}: tipo inválido ({tipo})."
+                )
+
+            if conta not in contas_validas:
+                problemas_validacao.append(
+                    f"Linha {linha}: conta inválida ({conta})."
+                )
+
+            for mes in meses_validacao:
+                valor = registro[mes]
+
+                if valor is not None and not (
+                    isinstance(valor, (int, float, Decimal))
+                    and math.isfinite(float(valor))
+                ):
+                    problemas_validacao.append(
+                        f"Linha {linha}: valor inválido em {mes}."
+                    )
+
+        if problemas_validacao:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "mensagem": (
+                        "Processamento bloqueado: "
+                        "foram encontradas inconsistências no lote."
+                    ),
+                    "total_problemas": len(problemas_validacao),
+                    "problemas": problemas_validacao[:100],
+                }
             )
 
-            print(f"📦 Lote {lote_id} - offset {offset} - linhas carregadas: {len(rows)}", flush=True)
+        print(
+            f"✅ Validação prévia concluída: "
+            f"{len(linhas_staging)} linhas verificadas.",
+            flush=True
+        )
 
-            if not rows:
-                break
+        async with conn.transaction():
+            # limpa dados já processados do ano antes de recriar tudo
+            await conn.execute(
+                """
+                DELETE FROM meta_programas
+                WHERE ano = $1
+                """,
+                ano_ref
+            )
 
-            linhas_avaliadas += len(rows)
+            await conn.execute(
+                """
+                DELETE FROM projetado_programas
+                WHERE ano = $1
+                """,
+                ano_ref
+            )
 
-            meta_buffer = {}
-            proj_buffer = {}
+            await conn.execute(
+                """
+                DELETE FROM ofertas_programas
+                WHERE ano = $1
+                """,
+                ano_ref
+            )
 
-            for i, r in enumerate(rows, start=1):
-                print(
-                    f"➡️ Processando linha {i} | id={r['id']} | "
-                    f"tipo={r['tipo']} | conta={r['conta']} | "
-                    f"programa={r['programa_raw']} | subregiao={r['subregiao']}",
-                    flush=True
+            batch_size = 100
+            offset = 0
+            linhas_avaliadas = 0
+            problemas = []
+
+            programas_map = {
+                row["nome_programa"].strip().upper(): row["codigo"]
+                for row in await conn.fetch("SELECT codigo, nome_programa FROM programas")
+            }
+
+            financiamentos_map = {
+                row["nome_financiamento"].strip().upper(): row["codigo"]
+                for row in await conn.fetch("SELECT codigo, nome_financiamento FROM financiamento")
+            }
+
+            cr_map = {
+                row["cr"]: {
+                    "cod_programa": row["cod_programa"],
+                    "cod_modalidade": row["cod_modalidade"],
+                    "cod_formato": row["cod_formato"],
+                    "cod_financiamento": row["cod_financiamento"],
+                }
+                for row in await conn.fetch(
+                    """
+                    SELECT
+                        c.cr,
+                        COALESCE(e.cod_programa, c.cod_programa) AS cod_programa,
+                        c.cod_modalidade,
+                        c.cod_formato,
+                        c.cod_financiamento
+                    FROM cr_planejamento c
+                    LEFT JOIN cr_planejamento_excecao_ano e
+                        ON e.cr = c.cr
+                       AND e.ano = $1
+                    """,
+                    ano_ref
+                )
+            }
+
+            cr_uo_set = {
+                (row["cr"], row["cod_uo"])
+                for row in await conn.fetch("""
+                    SELECT cr, cod_uo
+                    FROM cr_planejamento_uo
+                    WHERE ativo = TRUE
+                """)
+            }
+
+            ofertas_map = {}
+
+            rows_uo = await conn.fetch(
+                """
+                SELECT codigo
+                FROM uo
+                """
+            )
+
+            uo_map = {
+                str(r["codigo"]).strip(): r["codigo"]
+                for r in rows_uo
+            }
+
+            rows_modalidade = await conn.fetch(
+                """
+                SELECT codigo, UPPER(nome) AS nome
+                FROM modalidade
+                """
+            )
+            modalidade_map = {r["nome"]: r["codigo"] for r in rows_modalidade}
+            print("🔄 Entrando no loop de processamento do planejamento", flush=True)
+            while True:
+                rows = await conn.fetch(
+                    """
+                    SELECT *
+                    FROM planejamento_staging
+                    WHERE lote_id = $1
+                      AND flag_valida = TRUE
+                    ORDER BY id
+                    LIMIT $2 OFFSET $3
+                    """,
+                    lote_id,
+                    batch_size,
+                    offset
                 )
 
-                ano = lote["ano_referencia"]
-                cr = r["cr_raw"]
+                print(f"📦 Lote {lote_id} - offset {offset} - linhas carregadas: {len(rows)}", flush=True)
 
-                cr_info = cr_map.get(cr)
+                if not rows:
+                    break
 
-                if cr_info is None:
-                    problemas.append({
-                        "linha": r["linha_numero"],
-                        "cr": cr,
-                        "erro": "CR não cadastrado em cr_planejamento"
-                    })
-                    continue
+                linhas_avaliadas += len(rows)
 
-                cod_programa = cr_info["cod_programa"]
-                cod_modalidade = cr_info["cod_modalidade"]
-                cod_formato = cr_info["cod_formato"]
-                cod_financiamento = cr_info["cod_financiamento"]
+                meta_buffer = {}
+                proj_buffer = {}
 
-                # -----------------------------
-                # UO VIA ARQUIVO + VALIDAÇÃO CR × UO
-                # -----------------------------
-                cod_uo = None
-                valor_uo_raw = r["cod_uo_raw"]
+                for i, r in enumerate(rows, start=1):
+                    print(
+                        f"➡️ Processando linha {i} | id={r['id']} | "
+                        f"tipo={r['tipo']} | conta={r['conta']} | "
+                        f"programa={r['programa_raw']} | subregiao={r['subregiao']}",
+                        flush=True
+                    )
 
-                if valor_uo_raw is not None:
-                    s_uo = str(valor_uo_raw).strip()
-                    if s_uo and s_uo.lower() != "nan":
-                        chave_uo = str(int(float(s_uo)))
-                        cod_uo = uo_map.get(chave_uo)
+                    ano = lote["ano_referencia"]
+                    cr = r["cr_raw"]
 
-                if cod_uo is None:
-                    problemas.append({
-                        "linha": r["linha_numero"],
-                        "cr": cr,
-                        "cod_uo_raw": valor_uo_raw,
-                        "erro": "UO do arquivo não encontrada na tabela uo"
-                    })
-                    continue
+                    cr_info = cr_map.get(cr)
 
-                if (cr, cod_uo) not in cr_uo_set:
-                    problemas.append({
-                        "linha": r["linha_numero"],
-                        "cr": cr,
-                        "cod_uo": cod_uo,
-                        "erro": "Vínculo CR × UO não cadastrado em cr_planejamento_uo"
-                    })
-                    continue
+                    if cr_info is None:
+                        problemas.append({
+                            "linha": r["linha_numero"],
+                            "cr": cr,
+                            "erro": "CR não cadastrado em cr_planejamento"
+                        })
+                        continue
+
+                    cod_programa = cr_info["cod_programa"]
+                    cod_modalidade = cr_info["cod_modalidade"]
+                    cod_formato = cr_info["cod_formato"]
+                    cod_financiamento = cr_info["cod_financiamento"]
+
+                    # -----------------------------
+                    # UO VIA ARQUIVO + VALIDAÇÃO CR × UO
+                    # -----------------------------
+                    cod_uo = None
+                    valor_uo_raw = r["cod_uo_raw"]
+
+                    if valor_uo_raw is not None:
+                        s_uo = str(valor_uo_raw).strip()
+                        if s_uo and s_uo.lower() != "nan":
+                            chave_uo = str(int(float(s_uo)))
+                            cod_uo = uo_map.get(chave_uo)
+
+                    if cod_uo is None:
+                        problemas.append({
+                            "linha": r["linha_numero"],
+                            "cr": cr,
+                            "cod_uo_raw": valor_uo_raw,
+                            "erro": "UO do arquivo não encontrada na tabela uo"
+                        })
+                        continue
+
+                    if (cr, cod_uo) not in cr_uo_set:
+                        problemas.append({
+                            "linha": r["linha_numero"],
+                            "cr": cr,
+                            "cod_uo": cod_uo,
+                            "erro": "Vínculo CR × UO não cadastrado em cr_planejamento_uo"
+                        })
+                        continue
                 
                 
 
-                # -----------------------------
-                # OFERTA
-                # -----------------------------
-                chave_oferta = (
-                    cod_programa,
-                    cod_financiamento,
-                    ano,
-                    cr,
-                    cod_uo or 0,
-                    cod_modalidade or 0,
-                    cod_formato or 0,
-                )
-
-                cod_oferta = ofertas_map.get(chave_oferta)
-
-                if cod_oferta is None:
-                    oferta_existente = await conn.fetchrow(
-                        """
-                        SELECT codigo
-                        FROM ofertas_programas
-                        WHERE cod_programa = $1
-                        AND COALESCE(cod_financiamento, 0) = COALESCE($2, 0)
-                        AND ano = $3
-                        AND COALESCE(cr, '') = COALESCE($4, '')
-                        AND COALESCE(cod_uo, 0) = COALESCE($5, 0)
-                        AND COALESCE(cod_modalidade, 0) = COALESCE($6, 0)
-                        AND COALESCE(cod_formato, 0) = COALESCE($7, 0)
-                        LIMIT 1
-                        """,
+                    # -----------------------------
+                    # OFERTA
+                    # -----------------------------
+                    chave_oferta = (
                         cod_programa,
                         cod_financiamento,
                         ano,
                         cr,
-                        cod_uo,
-                        cod_modalidade,
-                        cod_formato
+                        cod_uo or 0,
+                        cod_modalidade or 0,
+                        cod_formato or 0,
                     )
 
-                    if oferta_existente:
-                        cod_oferta = oferta_existente["codigo"]
-                    else:
-                        oferta = await conn.fetchrow(
+                    cod_oferta = ofertas_map.get(chave_oferta)
+
+                    if cod_oferta is None:
+                        oferta_existente = await conn.fetchrow(
                             """
-                            INSERT INTO ofertas_programas (
-                                cod_programa,
-                                cod_financiamento,
-                                ano,
-                                cr,
-                                cod_uo,
-                                cod_modalidade,
-                                cod_formato
-                            )
-                            VALUES ($1, $2, $3, $4, $5, $6, $7)
-                            RETURNING codigo
+                            SELECT codigo
+                            FROM ofertas_programas
+                            WHERE cod_programa = $1
+                            AND COALESCE(cod_financiamento, 0) = COALESCE($2, 0)
+                            AND ano = $3
+                            AND COALESCE(cr, '') = COALESCE($4, '')
+                            AND COALESCE(cod_uo, 0) = COALESCE($5, 0)
+                            AND COALESCE(cod_modalidade, 0) = COALESCE($6, 0)
+                            AND COALESCE(cod_formato, 0) = COALESCE($7, 0)
+                            LIMIT 1
                             """,
                             cod_programa,
                             cod_financiamento,
@@ -1119,164 +1262,315 @@ async def processar_planejamento(request: Request, lote_id: int):
                             cod_modalidade,
                             cod_formato
                         )
-                        cod_oferta = oferta["codigo"]
 
-                    ofertas_map[chave_oferta] = cod_oferta
+                        if oferta_existente:
+                            cod_oferta = oferta_existente["codigo"]
+                        else:
+                            oferta = await conn.fetchrow(
+                                """
+                                INSERT INTO ofertas_programas (
+                                    cod_programa,
+                                    cod_financiamento,
+                                    ano,
+                                    cr,
+                                    cod_uo,
+                                    cod_modalidade,
+                                    cod_formato
+                                )
+                                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                                RETURNING codigo
+                                """,
+                                cod_programa,
+                                cod_financiamento,
+                                ano,
+                                cr,
+                                cod_uo,
+                                cod_modalidade,
+                                cod_formato
+                            )
+                            cod_oferta = oferta["codigo"]
 
-                # -----------------------------
-                # MESES
-                # -----------------------------
-                meses = [
-                    ("jan", 1), ("fev", 2), ("mar", 3), ("abr", 4),
-                    ("mai", 5), ("jun", 6), ("jul", 7), ("ago", 8),
-                    ("set_", 9), ("out_", 10), ("nov", 11), ("dez", 12),
+                        ofertas_map[chave_oferta] = cod_oferta
+
+                    # -----------------------------
+                    # MESES
+                    # -----------------------------
+                    meses = [
+                        ("jan", 1), ("fev", 2), ("mar", 3), ("abr", 4),
+                        ("mai", 5), ("jun", 6), ("jul", 7), ("ago", 8),
+                        ("set_", 9), ("out_", 10), ("nov", 11), ("dez", 12),
+                    ]
+
+                    for campo_mes, num_mes in meses:
+                        valor = r[campo_mes]
+
+                        if not valor or valor == 0:
+                            continue
+
+                        matriculas = 0
+                        ha = 0
+                        receita = 0
+                        despesa = 0
+
+                        conta = (r["conta"] or "").strip().upper()
+
+                        if conta in ("MATRÍCULAS", "MATRICULAS"):
+                            matriculas = valor
+                        elif conta in ("HORA ALUNO", "HORA-ALUNO", "HORA_ALUNO"):
+                            ha = valor
+                        elif conta in ("RECEITAS CORRENTES", "RECEITA", "RECEITAS"):
+                            receita = valor
+                        elif conta in ("DESPESAS CORRENTES", "DESPESA", "DESPESAS"):
+                            despesa = valor
+
+                        if r["tipo"] == "META":
+                            chave = (cod_oferta, ano, num_mes)
+
+                            if chave not in meta_buffer:
+                                meta_buffer[chave] = [0, 0, 0, 0]
+
+                            meta_buffer[chave][0] += matriculas or 0
+                            meta_buffer[chave][1] += ha or 0
+                            meta_buffer[chave][2] += receita or 0
+                            meta_buffer[chave][3] += despesa or 0
+
+                        elif r["tipo"] == "PROJETADO":
+                            chave = (cod_oferta, ano, num_mes)
+
+                            if chave not in proj_buffer:
+                                proj_buffer[chave] = [0, 0, 0, 0]
+
+                            proj_buffer[chave][0] += matriculas or 0
+                            proj_buffer[chave][1] += ha or 0
+                            proj_buffer[chave][2] += receita or 0
+                            proj_buffer[chave][3] += despesa or 0
+
+                meta_rows = [
+                    (cod_oferta, ano, mes, vals[0], vals[1], vals[2], vals[3])
+                    for (cod_oferta, ano, mes), vals in meta_buffer.items()
+                ]
+                if meta_rows:
+                    await conn.executemany(
+                        """
+                        INSERT INTO meta_programas (
+                            cod_oferta, ano, mes,
+                            matriculas_meta, ha_meta, receita_meta, despesa_meta
+                        )
+                        VALUES ($1,$2,$3,$4,$5,$6,$7)
+                        ON CONFLICT (cod_oferta, ano, mes)
+                        DO UPDATE SET
+                            matriculas_meta = meta_programas.matriculas_meta + EXCLUDED.matriculas_meta,
+                            ha_meta = meta_programas.ha_meta + EXCLUDED.ha_meta,
+                            receita_meta = meta_programas.receita_meta + EXCLUDED.receita_meta,
+                            despesa_meta = meta_programas.despesa_meta + EXCLUDED.despesa_meta
+                        """,
+                        meta_rows
+                    )
+
+                proj_rows = [
+                    (cod_oferta, ano, mes, vals[0], vals[1], vals[2], vals[3])
+                    for (cod_oferta, ano, mes), vals in proj_buffer.items()
                 ]
 
-                for campo_mes, num_mes in meses:
-                    valor = r[campo_mes]
-
-                    if not valor or valor == 0:
-                        continue
-
-                    matriculas = 0
-                    ha = 0
-                    receita = 0
-                    despesa = 0
-
-                    conta = (r["conta"] or "").strip().upper()
-
-                    if conta in ("MATRÍCULAS", "MATRICULAS"):
-                        matriculas = valor
-                    elif conta in ("HORA ALUNO", "HORA-ALUNO", "HORA_ALUNO"):
-                        ha = valor
-                    elif conta in ("RECEITAS CORRENTES", "RECEITA", "RECEITAS"):
-                        receita = valor
-                    elif conta in ("DESPESAS CORRENTES", "DESPESA", "DESPESAS"):
-                        despesa = valor
-
-                    if r["tipo"] == "META":
-                        chave = (cod_oferta, ano, num_mes)
-
-                        if chave not in meta_buffer:
-                            meta_buffer[chave] = [0, 0, 0, 0]
-
-                        meta_buffer[chave][0] += matriculas or 0
-                        meta_buffer[chave][1] += ha or 0
-                        meta_buffer[chave][2] += receita or 0
-                        meta_buffer[chave][3] += despesa or 0
-
-                    elif r["tipo"] == "PROJETADO":
-                        chave = (cod_oferta, ano, num_mes)
-
-                        if chave not in proj_buffer:
-                            proj_buffer[chave] = [0, 0, 0, 0]
-
-                        proj_buffer[chave][0] += matriculas or 0
-                        proj_buffer[chave][1] += ha or 0
-                        proj_buffer[chave][2] += receita or 0
-                        proj_buffer[chave][3] += despesa or 0
-
-            meta_rows = [
-                (cod_oferta, ano, mes, vals[0], vals[1], vals[2], vals[3])
-                for (cod_oferta, ano, mes), vals in meta_buffer.items()
-            ]
-            if meta_rows:
-                await conn.executemany(
-                    """
-                    INSERT INTO meta_programas (
-                        cod_oferta, ano, mes,
-                        matriculas_meta, ha_meta, receita_meta, despesa_meta
+                if proj_rows:
+                    await conn.executemany(
+                        """
+                        INSERT INTO projetado_programas (
+                            cod_oferta, ano, mes,
+                            matriculas_proj, ha_proj, receita_proj, despesa_proj
+                        )
+                        VALUES ($1,$2,$3,$4,$5,$6,$7)
+                        ON CONFLICT (cod_oferta, ano, mes)
+                        DO UPDATE SET
+                            matriculas_proj = projetado_programas.matriculas_proj + EXCLUDED.matriculas_proj,
+                            ha_proj = projetado_programas.ha_proj + EXCLUDED.ha_proj,
+                            receita_proj = projetado_programas.receita_proj + EXCLUDED.receita_proj,
+                            despesa_proj = projetado_programas.despesa_proj + EXCLUDED.despesa_proj
+                        """,
+                        proj_rows
                     )
-                    VALUES ($1,$2,$3,$4,$5,$6,$7)
-                    ON CONFLICT (cod_oferta, ano, mes)
-                    DO UPDATE SET
-                        matriculas_meta = meta_programas.matriculas_meta + EXCLUDED.matriculas_meta,
-                        ha_meta = meta_programas.ha_meta + EXCLUDED.ha_meta,
-                        receita_meta = meta_programas.receita_meta + EXCLUDED.receita_meta,
-                        despesa_meta = meta_programas.despesa_meta + EXCLUDED.despesa_meta
-                    """,
-                    meta_rows
+
+                offset += batch_size
+
+            # -----------------------------
+            # ATUALIZAR AGREGADOS
+            # -----------------------------
+            await conn.execute(
+                """
+                UPDATE ofertas_programas o
+                SET
+                    qtd_matriculas = COALESCE((
+                        SELECT SUM(m.matriculas_meta)
+                        FROM meta_programas m
+                        WHERE m.cod_oferta = o.codigo
+                        AND m.ano = o.ano
+                    ), 0),
+                    qtd_hora_aluno = COALESCE((
+                        SELECT SUM(m.ha_meta)
+                        FROM meta_programas m
+                        WHERE m.cod_oferta = o.codigo
+                        AND m.ano = o.ano
+                    ), 0),
+                    valor_receita = COALESCE((
+                        SELECT SUM(m.receita_meta)
+                        FROM meta_programas m
+                        WHERE m.cod_oferta = o.codigo
+                        AND m.ano = o.ano
+                    ), 0),
+                    valor_despesa = COALESCE((
+                        SELECT SUM(m.despesa_meta)
+                        FROM meta_programas m
+                        WHERE m.cod_oferta = o.codigo
+                        AND m.ano = o.ano
+                    ), 0)
+                WHERE o.ano = $1
+                """,
+                lote["ano_referencia"]
+            )
+
+            # Impedir publicacao parcial do planejamento
+            if problemas:
+                print(
+                    f"❌ Processamento bloqueado: "
+                    f"{len(problemas)} inconsistências.",
+                    flush=True
                 )
 
-            proj_rows = [
-                (cod_oferta, ano, mes, vals[0], vals[1], vals[2], vals[3])
-                for (cod_oferta, ano, mes), vals in proj_buffer.items()
-            ]
-
-            if proj_rows:
-                await conn.executemany(
-                    """
-                    INSERT INTO projetado_programas (
-                        cod_oferta, ano, mes,
-                        matriculas_proj, ha_proj, receita_proj, despesa_proj
-                    )
-                    VALUES ($1,$2,$3,$4,$5,$6,$7)
-                    ON CONFLICT (cod_oferta, ano, mes)
-                    DO UPDATE SET
-                        matriculas_proj = projetado_programas.matriculas_proj + EXCLUDED.matriculas_proj,
-                        ha_proj = projetado_programas.ha_proj + EXCLUDED.ha_proj,
-                        receita_proj = projetado_programas.receita_proj + EXCLUDED.receita_proj,
-                        despesa_proj = projetado_programas.despesa_proj + EXCLUDED.despesa_proj
-                    """,
-                    proj_rows
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "mensagem": (
+                            "Processamento cancelado. "
+                            "Foram encontradas inconsistências "
+                            "durante a importação."
+                        ),
+                        "total_problemas": len(problemas),
+                        "problemas": problemas[:100],
+                    }
                 )
 
-            offset += batch_size
+            if linhas_avaliadas != total_validas:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Processamento cancelado: quantidade "
+                        "de linhas processadas diferente "
+                        "da quantidade de linhas válidas."
+                    )
+                )
 
-        # -----------------------------
-        # ATUALIZAR AGREGADOS
-        # -----------------------------
-        await conn.execute(
-            """
-            UPDATE ofertas_programas o
-            SET
-                qtd_matriculas = COALESCE((
-                    SELECT SUM(m.matriculas_meta)
-                    FROM meta_programas m
-                    WHERE m.cod_oferta = o.codigo
-                    AND m.ano = o.ano
-                ), 0),
-                qtd_hora_aluno = COALESCE((
-                    SELECT SUM(m.ha_meta)
-                    FROM meta_programas m
-                    WHERE m.cod_oferta = o.codigo
-                    AND m.ano = o.ano
-                ), 0),
-                valor_receita = COALESCE((
-                    SELECT SUM(m.receita_meta)
-                    FROM meta_programas m
-                    WHERE m.cod_oferta = o.codigo
-                    AND m.ano = o.ano
-                ), 0),
-                valor_despesa = COALESCE((
-                    SELECT SUM(m.despesa_meta)
-                    FROM meta_programas m
-                    WHERE m.cod_oferta = o.codigo
-                    AND m.ano = o.ano
-                ), 0)
-            WHERE o.ano = $1
-            """,
-            lote["ano_referencia"]
-        )
+            print("❌ TOTAL PROBLEMAS:", len(problemas), flush=True)
+            print("❌ AMOSTRA PROBLEMAS:", problemas[:10], flush=True)
 
-        await conn.execute(
-            """
-            UPDATE planejamento_import_lotes
-            SET status_processamento = 'processado'
-            WHERE id = $1
-            """,
-            lote_id
-        )
+            # RECONCILIACAO FINAL DO PLANEJAMENTO
+            totais_origem = await conn.fetchrow(
+                """
+                SELECT
+                    COALESCE(SUM(
+                        CASE WHEN UPPER(TRIM(conta)) IN ('MATRÍCULAS','MATRICULAS')
+                        THEN COALESCE(jan,0)+COALESCE(fev,0)+COALESCE(mar,0)+
+                             COALESCE(abr,0)+COALESCE(mai,0)+COALESCE(jun,0)+
+                             COALESCE(jul,0)+COALESCE(ago,0)+COALESCE(set_,0)+
+                             COALESCE(out_,0)+COALESCE(nov,0)+COALESCE(dez,0)
+                        ELSE 0 END
+                    ),0) AS matriculas,
+                    COALESCE(SUM(
+                        CASE WHEN UPPER(TRIM(conta)) IN
+                            ('HORA ALUNO','HORA-ALUNO','HORA_ALUNO')
+                        THEN COALESCE(jan,0)+COALESCE(fev,0)+COALESCE(mar,0)+
+                             COALESCE(abr,0)+COALESCE(mai,0)+COALESCE(jun,0)+
+                             COALESCE(jul,0)+COALESCE(ago,0)+COALESCE(set_,0)+
+                             COALESCE(out_,0)+COALESCE(nov,0)+COALESCE(dez,0)
+                        ELSE 0 END
+                    ),0) AS horas_aluno,
+                    COALESCE(SUM(
+                        CASE WHEN UPPER(TRIM(conta)) IN
+                            ('RECEITAS CORRENTES','RECEITA','RECEITAS')
+                        THEN COALESCE(jan,0)+COALESCE(fev,0)+COALESCE(mar,0)+
+                             COALESCE(abr,0)+COALESCE(mai,0)+COALESCE(jun,0)+
+                             COALESCE(jul,0)+COALESCE(ago,0)+COALESCE(set_,0)+
+                             COALESCE(out_,0)+COALESCE(nov,0)+COALESCE(dez,0)
+                        ELSE 0 END
+                    ),0) AS receita
+                FROM planejamento_staging
+                WHERE lote_id = $1
+                  AND flag_valida = TRUE
+                  AND UPPER(TRIM(tipo)) = 'META'
+                """,
+                lote_id
+            )
 
-        print("❌ TOTAL PROBLEMAS:", len(problemas), flush=True)
-        print("❌ AMOSTRA PROBLEMAS:", problemas[:10], flush=True)
+            totais_destino = await conn.fetchrow(
+                """
+                SELECT
+                    COALESCE(SUM(matriculas_meta),0) AS matriculas,
+                    COALESCE(SUM(ha_meta),0) AS horas_aluno,
+                    COALESCE(SUM(receita_meta),0) AS receita
+                FROM meta_programas
+                WHERE ano = $1
+                """,
+                ano_ref
+            )
 
-        return {
-            "ok": True,
-            "lote_id": lote_id,
-            "linhas_avaliadas": linhas_avaliadas,
-            "problemas": problemas[:100]
-        }
+            divergencias = {}
+
+            for indicador in ("matriculas", "horas_aluno", "receita"):
+                origem = Decimal(str(totais_origem[indicador]))
+                destino = Decimal(str(totais_destino[indicador]))
+
+                if origem != destino:
+                    divergencias[indicador] = {
+                        "origem": str(origem),
+                        "destino": str(destino),
+                        "diferenca": str(destino - origem)
+                    }
+
+            if divergencias:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "mensagem": "Divergência nos totais. Transação cancelada.",
+                        "divergencias": divergencias
+                    }
+                )
+
+            await conn.execute(
+                """
+                UPDATE planejamento_import_lotes
+                SET status_processamento = 'processado'
+                WHERE id = $1
+                """,
+                lote_id
+            )
+
+            print("Reconciliação aprovada e status atualizado.", flush=True)
+
+            if simular:
+                print("SIMULAÇÃO APROVADA — ROLLBACK OBRIGATÓRIO", flush=True)
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "simulacao": True,
+                        "resultado": "APROVADO",
+                        "mensagem": "Processamento validado. Alterações desfeitas.",
+                        "lote_id": lote_id,
+                        "linhas_avaliadas": linhas_avaliadas,
+                        "totais_origem": {
+                            k: str(totais_origem[k])
+                            for k in ("matriculas", "horas_aluno", "receita")
+                        },
+                        "totais_destino": {
+                            k: str(totais_destino[k])
+                            for k in ("matriculas", "horas_aluno", "receita")
+                        }
+                    }
+                )
+            return {
+                "ok": True,
+                "lote_id": lote_id,
+                "linhas_avaliadas": linhas_avaliadas,
+                "problemas": problemas[:100]
+            }
 
 def padronizar_nome(v):
     s = norm_text(v)
@@ -1382,13 +1676,27 @@ async def importar_matriculas_realizadas(
 
             lote_id = lote["id"]
 
-            cr_formato_map = {
-                row["cr"]: row["cod_formato"]
-                for row in await conn.fetch("""
-                    SELECT cr, cod_formato
-                    FROM cr_planejamento
-                """)
-            }
+            # Cadastro de CRs para validação das matrículas
+            cr_cadastro_map = {}
+
+            cr_cadastrados = await conn.fetch(
+                """
+                SELECT
+                    cr,
+                    cod_programa,
+                    cod_modalidade,
+                    cod_formato,
+                    cod_financiamento
+                FROM cr_planejamento
+                """
+            )
+
+            for cadastro in cr_cadastrados:
+                chave = cadastro["cr"]
+
+                cr_cadastro_map.setdefault(
+                    chave, []
+                ).append(cadastro)
 
             registros = []
             total_validas = 0
@@ -1432,49 +1740,134 @@ async def importar_matriculas_realizadas(
                 cod_programa = None
                 cod_formato = None
 
+                try:
+                    if pd.isna(valor_raw) or str(valor_raw).strip() == "":
+                        continue
+
+                    valor_decimal = Decimal(
+                        str(valor_raw)
+                        .strip()
+                        .replace("\xa0", "")
+                        .replace(",", ".")
+                    )
+
+                    if not valor_decimal.is_finite():
+                        erros.append("Valor de matrículas não finito")
+
+                    elif valor_decimal != valor_decimal.to_integral_value():
+                        erros.append("Valor de matrículas fracionário")
+
+                    else:
+                        valor = int(valor_decimal)
+
+                except Exception:
+                    erros.append("Valor de matrículas inválido")
+
+                # Validação estrita dos campos numéricos obrigatórios
+                def validar_inteiro_obrigatorio(raw, campo):
+                    if pd.isna(raw) or str(raw).strip() == "":
+                        erros.append(f"{campo} não informado")
+                        return None
+
+                    try:
+                        numero = Decimal(
+                            str(raw)
+                            .strip()
+                            .replace("\xa0", "")
+                            .replace(",", ".")
+                        )
+
+                        if not numero.is_finite():
+                            erros.append(f"{campo} inválido")
+                            return None
+
+                        if numero != numero.to_integral_value():
+                            erros.append(f"{campo} fracionário")
+                            return None
+
+                        return int(numero)
+
+                    except Exception:
+                        erros.append(f"{campo} inválido")
+                        return None
+
+                # Validação do mês
+                mes = validar_inteiro_obrigatorio(mes_raw, "Mês")
+
+                if mes is not None and not 1 <= mes <= 12:
+                    erros.append("Mês fora do intervalo de 1 a 12")
+
+                # Validação do ano
+                ano = validar_inteiro_obrigatorio(ano_raw, "Ano")
+
+                if ano is not None and ano != ano_referencia:
+                    erros.append(
+                        f"Ano {ano} diferente do ano de "
+                        f"referência {ano_referencia}"
+                    )
+
+                # Validação dos códigos obrigatórios
+                cod_uo = validar_inteiro_obrigatorio(
+                    cod_uo_raw, "cod_uo"
+                )
+
+                cod_modalidade = validar_inteiro_obrigatorio(
+                    cod_modalidade_raw, "cod_modalidade"
+                )
+
+                cod_programa = validar_inteiro_obrigatorio(
+                    cod_programa_raw, "cod_programa"
+                )
+
+                # Validação cadastral do CR
                 if not cr:
                     erros.append("CR não informado")
-                
-                if cr:
-                    cod_formato = cr_formato_map.get(cr)
-                    if cod_formato is None:
-                        erros.append("CR não cadastrado em cr_planejamento ou sem cod_formato")
 
-                try:
-                    valor = norm_int(valor_raw)
-                    if valor is None:
-                        continue
-                except Exception:
-                    erros.append("Valor inválido")
+                elif cr not in cr_cadastro_map:
+                    erros.append(
+                        f"CR {cr} não cadastrado em cr_planejamento"
+                    )
 
-                try:
-                    mes = norm_int(mes_raw)
-                    if mes is None or mes < 1 or mes > 12:
-                        erros.append("Mês inválido")
-                except Exception:
-                    erros.append("Mês inválido")
+                elif (
+                    cod_programa is not None
+                    and cod_modalidade is not None
+                ):
+                    cadastros_compativeis = [
+                        cadastro
+                        for cadastro in cr_cadastro_map[cr]
+                        if (
+                            cadastro["cod_programa"] == cod_programa
+                            and cadastro["cod_modalidade"] == cod_modalidade
+                        )
+                    ]
 
-                try:
-                    ano = norm_int(ano_raw) if not pd.isna(ano_raw) else ano_referencia
-                    if ano is None:
-                        ano = ano_referencia
-                except Exception:
-                    erros.append("Ano inválido")
+                    if not cadastros_compativeis:
+                        erros.append(
+                            f"CR {cr} incompatível com o programa "
+                            f"{cod_programa} e a modalidade "
+                            f"{cod_modalidade}"
+                        )
 
-                try:
-                    cod_uo = norm_int(cod_uo_raw) if not pd.isna(cod_uo_raw) else None
-                except Exception:
-                    erros.append("cod_uo inválido")
+                    elif len(cadastros_compativeis) > 1:
+                        erros.append(
+                            f"CR {cr} com cadastro ambíguo "
+                            "em cr_planejamento"
+                        )
 
-                try:
-                    cod_modalidade = norm_int(cod_modalidade_raw) if not pd.isna(cod_modalidade_raw) else None
-                except Exception:
-                    erros.append("cod_modalidade inválido")
+                    else:
+                        cadastro = cadastros_compativeis[0]
 
-                try:
-                    cod_programa = norm_int(cod_programa_raw) if not pd.isna(cod_programa_raw) else None
-                except Exception:
-                    erros.append("cod_programa inválido")
+                        cod_formato = cadastro["cod_formato"]
+
+                        if cod_formato is None:
+                            erros.append(
+                                f"CR {cr} sem formato cadastrado"
+                            )
+
+                        if cadastro["cod_financiamento"] is None:
+                            erros.append(
+                                f"CR {cr} sem financiamento cadastrado"
+                            )
 
                 status = "PENDENTE" if not erros else "ERRO"
 
@@ -1551,122 +1944,746 @@ async def importar_matriculas_realizadas(
         "invalidas": total_invalidas,
     }
 
-
 @router.post("/importacoes/matriculas-realizadas/processar/{lote_id}")
 async def processar_matriculas_realizadas(request: Request, lote_id: int):
     pool = request.app.state.pool
     batch_size = 200
 
     async with pool.acquire() as conn:
-        lote = await conn.fetchrow(
-            """
-            SELECT *
-            FROM importacao_matriculas_lotes
-            WHERE id = $1
-            """,
-            lote_id
-        )
+        async with conn.transaction():
+            lote = await conn.fetchrow(
+                """
+                SELECT *
+                FROM importacao_matriculas_lotes
+                WHERE id = $1
+                FOR UPDATE
+                """,
+                lote_id
+            )
+            
+            if lote is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Lote não encontrado."
+                )
 
-        if not lote:
-            raise HTTPException(status_code=404, detail="Lote não encontrado.")
+            # Impede o reprocessamento de lotes finalizados
+            if lote["status"] in (
+                "PROCESSADO",
+                "PROCESSADO_COM_ERRO"
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"O lote {lote_id} já foi finalizado "
+                        f"com status {lote['status']}. "
+                        "Realize uma nova importação."
+                    )
+                )
 
-        await conn.execute(
-            """
-            UPDATE importacao_matriculas_lotes
-            SET status = 'PROCESSANDO',
-                processado_em = NULL
-            WHERE id = $1
-            """,
-            lote_id
-        )
+            ano = lote["ano_referencia"]
 
-        ids_rows = await conn.fetch(
-            """
-            SELECT id
-            FROM importacao_matriculas_staging
-            WHERE lote_id = $1
-              AND status = 'PENDENTE'
-            ORDER BY id
-            LIMIT $2
-            """,
-            lote_id,
-            batch_size
-        )
+            # Bloqueio transacional por ano de referência
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock($1::bigint)",
+                9100000000 + int(ano)
+            )
 
-        ids = [r["id"] for r in ids_rows]
+            # Verifica lotes posteriores após adquirir o bloqueio
+            lote_posterior = await conn.fetchval(
+                """
+                SELECT id
+                FROM importacao_matriculas_lotes
+                WHERE ano_referencia = $1
+                  AND id > $2
+                  AND status = 'PROCESSADO'
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                ano,
+                lote_id
+            )
 
-        # =========================================================
-        # SNAPSHOT DE MATRÍCULAS
-        # No início do processamento do lote, limpa o realizado
-        # de matrículas do ano para reconstruí-lo com o lote atual.
-        # Não altera HA, receita ou despesa.
-        # =========================================================
-        ja_processadas = await conn.fetchval(
-            """
-            SELECT COUNT(*)
-            FROM importacao_matriculas_staging
-            WHERE lote_id = $1
-            AND status IN ('RESOLVIDO', 'AMBIGUO', 'ERRO')
-            """,
-            lote_id
-        )
+            if lote_posterior is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Publicação bloqueada: o lote "
+                        f"{lote_posterior} é mais recente "
+                        f"e já foi processado."
+                    )
+                )
 
-        if (ja_processadas or 0) == 0:
+            anos_incorretos = await conn.fetchval(
+                """
+                SELECT COUNT(*)
+                FROM importacao_matriculas_staging
+                WHERE lote_id = $1
+                  AND ano IS DISTINCT FROM $2
+                """,
+                lote_id,
+                ano
+            )
+
+            if anos_incorretos:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Lote contém {anos_incorretos} registro(s) "
+                        f"com ano diferente de {ano}."
+                    )
+                )
+            
+
+            # Validação dos meses da importação
+            meses_invalidos = await conn.fetchval(
+                """
+                SELECT COUNT(*)
+                FROM importacao_matriculas_staging
+                WHERE lote_id = $1
+                  AND (
+                      mes IS NULL
+                      OR mes NOT BETWEEN 1 AND 12
+                  )
+                """,
+                lote_id
+            )
+
+            if meses_invalidos:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"O lote contém {meses_invalidos} registro(s) "
+                        "fora do período de janeiro a dezembro."
+                    )
+                )
+
+            # Identificação das competências importadas
+            meses_rows = await conn.fetch(
+                """
+                SELECT DISTINCT mes
+                FROM importacao_matriculas_staging
+                WHERE lote_id = $1
+                ORDER BY mes
+                """,
+                lote_id
+            )
+
+            meses_importados = [r["mes"] for r in meses_rows]
+
+            if not meses_importados:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Lote sem competências válidas."
+                )
+
+            ultimo_mes = max(meses_importados)
+
+            meses_esperados = list(range(1, ultimo_mes + 1))
+
+            if meses_importados != meses_esperados:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "A importação deve ser acumulada desde janeiro. "
+                        f"Competências esperadas: {meses_esperados}. "
+                        f"Competências encontradas: {meses_importados}."
+                    )
+                )
+            
+            # =========================================================
+            # BLOQUEIO ANTECIPADO DE LOTES COM REGISTROS INVÁLIDOS
+            # =========================================================
+
+            validacao_previa = await conn.fetchrow(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    COUNT(*) FILTER (
+                        WHERE status = 'ERRO'
+                    ) AS erros,
+                    COUNT(*) FILTER (
+                        WHERE status = 'AMBIGUO'
+                    ) AS ambiguos,
+                    COUNT(*) FILTER (
+                        WHERE status = 'RESOLVIDO'
+                    ) AS resolvidos,
+                    COUNT(*) FILTER (
+                        WHERE status = 'PENDENTE'
+                    ) AS pendentes
+                FROM importacao_matriculas_staging
+                WHERE lote_id = $1
+                """,
+                lote_id
+            )
+
+            if (
+                validacao_previa["erros"] > 0
+                or validacao_previa["ambiguos"] > 0
+            ):
+                await conn.execute(
+                    """
+                    UPDATE importacao_matriculas_lotes
+                    SET status = 'PROCESSADO_COM_ERRO',
+                        processadas = $2,
+                        processado_em = NOW()
+                    WHERE id = $1
+                    """,
+                    lote_id,
+                    (
+                        validacao_previa["resolvidos"]
+                        + validacao_previa["erros"]
+                        + validacao_previa["ambiguos"]
+                    )
+                )
+
+                return {
+                    "ok": True,
+                    "lote_id": lote_id,
+                    "linhas_avaliadas": 0,
+                    "atualizadas": 0,
+                    "ambiguas": int(
+                        validacao_previa["ambiguos"]
+                    ),
+                    "erros": int(
+                        validacao_previa["erros"]
+                    ),
+                    "publicado": False,
+                    "status_lote": "PROCESSADO_COM_ERRO",
+                    "total_registros": int(
+                        validacao_previa["total"]
+                    ),
+                    "total_resolvidos": int(
+                        validacao_previa["resolvidos"]
+                    ),
+                    "total_pendentes": int(
+                        validacao_previa["pendentes"]
+                    ),
+                    "mensagem": (
+                        "Processamento interrompido: "
+                        "o lote contém registros inválidos "
+                        "ou ambíguos. Corrija as inconsistências "
+                        "e importe um novo arquivo. "
+                        "Nenhuma matrícula deste lote foi publicada."
+                    )
+                }
+
+
+            ids_rows = await conn.fetch(
+                """
+                SELECT
+                    id,
+                    cr,
+                    ano,
+                    mes,
+                    cod_uo,
+                    cod_programa,
+                    cod_modalidade,
+                    cod_formato
+                FROM importacao_matriculas_staging
+                WHERE lote_id = $1
+                  AND status = 'PENDENTE'
+                ORDER BY id
+                LIMIT $2
+                """,
+                lote_id,
+                batch_size
+            )
+
+            if ids_rows:
+                await conn.execute(
+                    """
+                    UPDATE importacao_matriculas_lotes
+                    SET status = 'PROCESSANDO',
+                        processado_em = NULL
+                    WHERE id = $1
+                    """,
+                    lote_id
+                )
+
+                for s in ids_rows:
+                    sid = s["id"]
+
+                    campos_invalidos = (
+                        not s["cr"]
+                        or s["ano"] is None
+                        or s["mes"] is None
+                        or not (1 <= s["mes"] <= 12)
+                        or s["cod_uo"] is None
+                        or s["cod_programa"] is None
+                        or s["cod_modalidade"] is None
+                    )
+
+                    if campos_invalidos:
+                        await conn.execute(
+                            """
+                            UPDATE importacao_matriculas_staging
+                            SET status = 'ERRO',
+                                cod_oferta_resolvido = NULL,
+                                erro = 'Campos obrigatórios ausentes ou mês inválido.'
+                            WHERE id = $1
+                            """,
+                            sid
+                        )
+                        continue
+
+                    candidatas = await conn.fetch(
+                        """
+                        SELECT codigo
+                        FROM ofertas_programas
+                        WHERE ano = $1
+                          AND cr = $2
+                          AND cod_uo IS NOT DISTINCT FROM $3
+                          AND cod_programa IS NOT DISTINCT FROM $4
+                          AND cod_modalidade IS NOT DISTINCT FROM $5
+                          AND cod_formato IS NOT DISTINCT FROM $6
+                        ORDER BY codigo
+                        LIMIT 2
+                        """,
+                        s["ano"],
+                        s["cr"],
+                        s["cod_uo"],
+                        s["cod_programa"],
+                        s["cod_modalidade"],
+                        s["cod_formato"]
+                    )
+
+                    if len(candidatas) > 1:
+                        await conn.execute(
+                            """
+                            UPDATE importacao_matriculas_staging
+                            SET status = 'AMBIGUO',
+                                cod_oferta_resolvido = NULL,
+                                erro = 'Mais de uma oferta com os mesmos identificadores.'
+                            WHERE id = $1
+                            """,
+                            sid
+                        )
+                        continue
+
+                    if len(candidatas) == 1:
+                        codigo = candidatas[0]["codigo"]
+
+                    else:
+                        if s["cod_formato"] is None:
+                            semelhantes = await conn.fetchval(
+                                """
+                                SELECT COUNT(*)
+                                FROM ofertas_programas
+                                WHERE ano = $1
+                                  AND cr = $2
+                                  AND cod_uo IS NOT DISTINCT FROM $3
+                                  AND cod_programa IS NOT DISTINCT FROM $4
+                                  AND cod_modalidade IS NOT DISTINCT FROM $5
+                                """,
+                                s["ano"],
+                                s["cr"],
+                                s["cod_uo"],
+                                s["cod_programa"],
+                                s["cod_modalidade"]
+                            )
+
+                            if semelhantes:
+                                await conn.execute(
+                                    """
+                                    UPDATE importacao_matriculas_staging
+                                    SET status = 'AMBIGUO',
+                                        cod_oferta_resolvido = NULL,
+                                        erro = 'Formato desconhecido e existem ofertas semelhantes.'
+                                    WHERE id = $1
+                                    """,
+                                    sid
+                                )
+                                continue
+
+                        # Valida a classificação e o financiamento do CR
+                        classificacoes = await conn.fetch(
+                            """
+                            SELECT cod_financiamento
+                            FROM cr_planejamento
+                            WHERE cr = $1
+                              AND cod_programa = $2
+                              AND cod_modalidade = $3
+                              AND cod_formato = $4
+                            LIMIT 2
+                            """,
+                            s["cr"],
+                            s["cod_programa"],
+                            s["cod_modalidade"],
+                            s["cod_formato"]
+                        )
+
+                        if (
+                            len(classificacoes) != 1
+                            or classificacoes[0]["cod_financiamento"] is None
+                        ):
+                            await conn.execute(
+                                """
+                                UPDATE importacao_matriculas_staging
+                                SET status = 'ERRO',
+                                    cod_oferta_resolvido = NULL,
+                                    erro = 'Classificação ou financiamento do CR inválido ou ambíguo.'
+                                WHERE id = $1
+                                """,
+                                sid
+                            )
+                            continue
+
+                        cod_financiamento = classificacoes[0]["cod_financiamento"]
+
+                        codigo = await conn.fetchval(
+                            """
+                            INSERT INTO ofertas_programas (
+                                cod_uo,
+                                cr,
+                                cod_programa,
+                                cod_modalidade,
+                                cod_financiamento,
+                                qtd_matriculas,
+                                qtd_hora_aluno,
+                                valor_receita,
+                                valor_despesa,
+                                ano,
+                                cod_formato,
+                                origem
+                            )
+                            VALUES (
+                                $1, $2, $3, $4,
+                                $7, 0, 0, 0, 0,
+                                $5, $6,
+                                'REALIZADO_SEM_PLANEJAMENTO'
+                            )
+                            RETURNING codigo
+                            """,
+                            s["cod_uo"],
+                            s["cr"],
+                            s["cod_programa"],
+                            s["cod_modalidade"],
+                            s["ano"],
+                            s["cod_formato"],
+                            cod_financiamento
+                        )
+
+                    await conn.execute(
+                        """
+                        UPDATE importacao_matriculas_staging
+                        SET status = 'RESOLVIDO',
+                            cod_oferta_resolvido = $2,
+                            erro = NULL
+                        WHERE id = $1
+                        """,
+                        sid,
+                        codigo
+                    )
+
+                ids = [r["id"] for r in ids_rows]
+
+                resumo = await conn.fetchrow(
+                    """
+                    SELECT
+                        COUNT(*) FILTER (
+                            WHERE status = 'RESOLVIDO'
+                        ) AS resolvidos,
+                        COUNT(*) FILTER (
+                            WHERE status = 'AMBIGUO'
+                        ) AS ambiguos,
+                        COUNT(*) FILTER (
+                            WHERE status = 'ERRO'
+                        ) AS erros
+                    FROM importacao_matriculas_staging
+                    WHERE id = ANY($1::bigint[])
+                    """,
+                    ids
+                )
+
+                processadas = await conn.fetchval(
+                    """
+                    SELECT COUNT(*)
+                    FROM importacao_matriculas_staging
+                    WHERE lote_id = $1
+                      AND status IN (
+                          'RESOLVIDO',
+                          'AMBIGUO',
+                          'ERRO'
+                      )
+                    """,
+                    lote_id
+                )
+
+                await conn.execute(
+                    """
+                    UPDATE importacao_matriculas_lotes
+                    SET processadas = $2
+                    WHERE id = $1
+                    """,
+                    lote_id,
+                    processadas
+                )
+
+                return {
+                    "ok": True,
+                    "lote_id": lote_id,
+                    "linhas_avaliadas": len(ids),
+                    "atualizadas": resumo["resolvidos"] or 0,
+                    "ambiguas": resumo["ambiguos"] or 0,
+                    "erros": resumo["erros"] or 0,
+                    "publicado": False
+                }
+
+            totais = await conn.fetchrow(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    COUNT(*) FILTER (
+                        WHERE status = 'RESOLVIDO'
+                    ) AS resolvidos,
+                    COUNT(*) FILTER (
+                        WHERE status = 'ERRO'
+                    ) AS erros,
+                    COUNT(*) FILTER (
+                        WHERE status = 'AMBIGUO'
+                    ) AS ambiguos,
+                    COUNT(*) FILTER (
+                        WHERE status = 'PENDENTE'
+                    ) AS pendentes,
+                    COUNT(*) FILTER (
+                        WHERE status NOT IN (
+                            'RESOLVIDO',
+                            'ERRO',
+                            'AMBIGUO',
+                            'PENDENTE'
+                        )
+                        OR status IS NULL
+                    ) AS outros
+                FROM importacao_matriculas_staging
+                WHERE lote_id = $1
+                """,
+                lote_id
+            )
+
+            if not totais["total"]:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Lote sem registros. Publicação bloqueada."
+                )
+
+            possui_pendencias = (
+                totais["erros"]
+                or totais["ambiguos"]
+                or totais["pendentes"]
+                or totais["outros"]
+            )
+
+            if possui_pendencias:
+                await conn.execute(
+                    """
+                    UPDATE importacao_matriculas_lotes
+                    SET status = 'PROCESSADO_COM_ERRO',
+                        processadas = $2,
+                        processado_em = NOW()
+                    WHERE id = $1
+                    """,
+                    lote_id,
+                    (
+                        totais["resolvidos"]
+                        + totais["erros"]
+                        + totais["ambiguos"]
+                    )
+                )
+
+                return {
+                    "ok": True,
+                    "lote_id": lote_id,
+                    "linhas_avaliadas": 0,
+                    "atualizadas": 0,
+                    "ambiguas": totais["ambiguos"],
+                    "erros": totais["erros"],
+                    "publicado": False,
+                    "mensagem": (
+                        "Publicação bloqueada: "
+                        "existem erros ou ambiguidades no lote."
+                    )
+                }
+
+            invalidos = await conn.fetchval(
+                """
+                SELECT COUNT(*)
+                FROM importacao_matriculas_staging s
+                LEFT JOIN ofertas_programas o
+                    ON o.codigo = s.cod_oferta_resolvido
+                WHERE s.lote_id = $1
+                  AND (
+                      s.cod_oferta_resolvido IS NULL
+                      OR s.valor IS NULL
+                      OR s.ano IS DISTINCT FROM o.ano
+                      OR s.cr IS DISTINCT FROM o.cr
+                      OR s.cod_uo IS DISTINCT FROM o.cod_uo
+                      OR s.cod_programa IS DISTINCT FROM o.cod_programa
+                      OR s.cod_modalidade IS DISTINCT FROM o.cod_modalidade
+                      OR s.cod_formato IS DISTINCT FROM o.cod_formato
+                  )
+                """,
+                lote_id
+            )
+
+            if invalidos:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"{invalidos} registro(s) com vínculo "
+                        "ou valor inválido. Publicação bloqueada."
+                    )
+                )
+
+            # Limpa exclusivamente as matrículas do período importado.
+            # Preserva os meses posteriores, HA, receita e despesa.
             await conn.execute(
                 """
                 UPDATE realizado_programas
                 SET matriculas_real = NULL
                 WHERE ano = $1
+                  AND mes BETWEEN 1 AND $2
                 """,
-                lote["ano_referencia"]
+                ano,
+                ultimo_mes
             )
 
-        if not ids:
-            processadas = await conn.fetchval(
+            await conn.execute(
                 """
-                SELECT COUNT(*)
+                INSERT INTO realizado_programas (
+                    cod_oferta,
+                    ano,
+                    mes,
+                    matriculas_real,
+                    ha_real,
+                    receita_real,
+                    despesa_real,
+                    cod_programa
+                )
+                SELECT
+                    cod_oferta_resolvido,
+                    ano,
+                    mes,
+                    SUM(valor),
+                    0,
+                    0,
+                    0,
+                    MAX(cod_programa)
                 FROM importacao_matriculas_staging
                 WHERE lote_id = $1
-                  AND status IN ('RESOLVIDO', 'AMBIGUO', 'ERRO')
+                  AND status = 'RESOLVIDO'
+                GROUP BY
+                    cod_oferta_resolvido,
+                    ano,
+                    mes
+                ON CONFLICT (cod_oferta, ano, mes)
+                DO UPDATE SET
+                    matriculas_real = EXCLUDED.matriculas_real,
+                    cod_programa = COALESCE(
+                        realizado_programas.cod_programa,
+                        EXCLUDED.cod_programa
+                    )
                 """,
                 lote_id
             )
 
-            erros_total = await conn.fetchval(
+            # =========================================================
+            # RECONCILIAÇÃO DAS MATRÍCULAS ANTES DA PUBLICAÇÃO
+            # =========================================================
+
+            reconciliacao = await conn.fetchrow(
                 """
-                SELECT COUNT(*)
-                FROM importacao_matriculas_staging
-                WHERE lote_id = $1
-                  AND status = 'ERRO'
+                WITH esperado AS (
+                    SELECT
+                        cod_oferta_resolvido AS cod_oferta,
+                        ano,
+                        mes,
+                        SUM(valor) AS matriculas
+                    FROM importacao_matriculas_staging
+                    WHERE lote_id = $1
+                      AND status = 'RESOLVIDO'
+                    GROUP BY
+                        cod_oferta_resolvido,
+                        ano,
+                        mes
+                ),
+                realizado AS (
+                    SELECT
+                        cod_oferta,
+                        ano,
+                        mes,
+                        SUM(matriculas_real) AS matriculas
+                    FROM realizado_programas
+                    WHERE ano = $2
+                      AND mes BETWEEN 1 AND $3
+                      AND matriculas_real IS NOT NULL
+                    GROUP BY
+                        cod_oferta,
+                        ano,
+                        mes
+                ),
+                divergencias AS (
+                    SELECT
+                        e.matriculas AS esperado,
+                        r.matriculas AS realizado
+                    FROM esperado e
+                    FULL OUTER JOIN realizado r
+                      ON e.cod_oferta = r.cod_oferta
+                     AND e.ano = r.ano
+                     AND e.mes = r.mes
+                    WHERE e.matriculas
+                          IS DISTINCT FROM r.matriculas
+                )
+                SELECT
+                    (
+                        SELECT COALESCE(SUM(matriculas), 0)
+                        FROM esperado
+                    ) AS total_esperado,
+                    (
+                        SELECT COALESCE(SUM(matriculas), 0)
+                        FROM realizado
+                    ) AS total_realizado,
+                    (
+                        SELECT COUNT(*)
+                        FROM divergencias
+                    ) AS total_divergencias
                 """,
-                lote_id
+                lote_id,
+                ano,
+                ultimo_mes
             )
 
-            ambiguas_total = await conn.fetchval(
-                """
-                SELECT COUNT(*)
-                FROM importacao_matriculas_staging
-                WHERE lote_id = $1
-                  AND status = 'AMBIGUO'
-                """,
-                lote_id
-            )
+            total_esperado = reconciliacao["total_esperado"]
+            total_realizado = reconciliacao["total_realizado"]
+            total_divergencias = reconciliacao["total_divergencias"]
 
-            status_final = "PROCESSADO"
-            if (erros_total or 0) > 0 or (ambiguas_total or 0) > 0:
-                status_final = "PROCESSADO_COM_ERRO"
+            if (
+                total_esperado != total_realizado
+                or total_divergencias > 0
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Publicação bloqueada por divergência "
+                        "na reconciliação das matrículas. "
+                        f"Total esperado: {total_esperado}. "
+                        f"Total realizado: {total_realizado}. "
+                        f"Divergências por oferta e competência: "
+                        f"{total_divergencias}. "
+                        "Nenhuma alteração nas matrículas foi publicada."
+                    )
+                )
 
             await conn.execute(
                 """
                 UPDATE importacao_matriculas_lotes
-                SET status = $2,
-                    processadas = $3,
+                SET status = 'PROCESSADO',
+                    processadas = $2,
                     processado_em = NOW()
                 WHERE id = $1
                 """,
                 lote_id,
-                status_final,
-                processadas
+                totais["resolvidos"]
             )
 
             return {
@@ -1675,264 +2692,64 @@ async def processar_matriculas_realizadas(request: Request, lote_id: int):
                 "linhas_avaliadas": 0,
                 "atualizadas": 0,
                 "ambiguas": 0,
-                "erros": 0
+                "erros": 0,
+                "publicado": True,
+                "status_lote": "PROCESSADO",
+                "ano_referencia": int(ano),
+                "primeiro_mes": 1,
+                "ultimo_mes": int(ultimo_mes),
+                "meses_importados": meses_importados,
+                "total_registros": int(totais["total"]),
+                "total_resolvidos": int(totais["resolvidos"]),
+                "reconciliacao": {
+                    "validada": True,
+                    "total_esperado": int(total_esperado),
+                    "total_realizado": int(total_realizado),
+                    "diferenca": int(
+                        total_realizado - total_esperado
+                    ),
+                    "divergencias": int(total_divergencias)
+                },
+                "mensagem": (
+                    "Matrículas publicadas integralmente "
+                    "e reconciliadas com sucesso."
+                )
             }
 
-        await conn.execute(
-            """
-            WITH candidatos AS (
-                SELECT
-                    s.id AS staging_id,
-                    o.codigo AS cod_oferta,
-                    COUNT(*) OVER (PARTITION BY s.id) AS qtd
-                FROM importacao_matriculas_staging s
-                JOIN ofertas_programas o
-                  ON o.ano = s.ano
-                 AND o.cr = s.cr
-                 AND COALESCE(o.cod_uo, 0) = COALESCE(s.cod_uo, 0)
-                 AND COALESCE(o.cod_modalidade, 0) = COALESCE(s.cod_modalidade, 0)
-                 AND COALESCE(o.cod_programa, 0) = COALESCE(s.cod_programa, 0)
-                 AND COALESCE(o.cod_formato, 0) = COALESCE(s.cod_formato, 0)
-                WHERE s.id = ANY($1::bigint[])
-                  AND s.status = 'PENDENTE'
-            )
-            UPDATE importacao_matriculas_staging s
-            SET cod_oferta_resolvido = c.cod_oferta,
-                status = 'RESOLVIDO',
-                erro = NULL
-            FROM candidatos c
-            WHERE s.id = c.staging_id
-              AND c.qtd = 1
-            """,
-            ids
-        )
-
-        await conn.execute(
-            """
-            WITH candidatos AS (
-                SELECT
-                    s.id AS staging_id,
-                    COUNT(*) AS qtd
-                FROM importacao_matriculas_staging s
-                JOIN ofertas_programas o
-                  ON o.ano = s.ano
-                 AND o.cr = s.cr
-                 AND COALESCE(o.cod_uo, 0) = COALESCE(s.cod_uo, 0)
-                 AND COALESCE(o.cod_modalidade, 0) = COALESCE(s.cod_modalidade, 0)
-                 AND COALESCE(o.cod_programa, 0) = COALESCE(s.cod_programa, 0)
-                 AND COALESCE(o.cod_formato, 0) = COALESCE(s.cod_formato, 0)
-                WHERE s.id = ANY($1::bigint[])
-                  AND s.status = 'PENDENTE'
-                GROUP BY s.id
-            )
-            UPDATE importacao_matriculas_staging s
-            SET status = 'AMBIGUO',
-                erro = 'Mais de uma oferta encontrada para a combinação exata informada.'
-            FROM candidatos c
-            WHERE s.id = c.staging_id
-              AND c.qtd > 1
-              AND s.status = 'PENDENTE'
-            """,
-            ids
-        )
-
-        await conn.execute(
-            """
-            UPDATE importacao_matriculas_staging s
-            SET
-                cod_oferta_resolvido = o.codigo,
-                status = 'RESOLVIDO',
-                erro = NULL
-            FROM ofertas_programas o
-            WHERE s.id = ANY($1::bigint[])
-            AND s.status = 'PENDENTE'
-            AND o.ano = s.ano
-            AND o.cr = s.cr
-            AND COALESCE(o.cod_uo,0)=COALESCE(s.cod_uo,0)
-            AND COALESCE(o.cod_modalidade,0)=COALESCE(s.cod_modalidade,0)
-            AND COALESCE(o.cod_programa,0)=COALESCE(s.cod_programa,0)
-            AND COALESCE(o.cod_formato,0)=COALESCE(s.cod_formato,0)
-            """,
-            ids
-        )
-
-        await conn.execute(
-            """
-            INSERT INTO ofertas_programas (
-                cod_uo,
-                cr,
-                cod_programa,
-                cod_modalidade,
-                cod_financiamento,
-                qtd_matriculas,
-                qtd_hora_aluno,
-                valor_receita,
-                valor_despesa,
-                ano,
-                cod_formato,
-                origem
-            )
-            SELECT DISTINCT
-                s.cod_uo,
-                s.cr,
-                s.cod_programa,
-                s.cod_modalidade,
-                NULL::integer AS cod_financiamento,
-                0 AS qtd_matriculas,
-                0 AS qtd_hora_aluno,
-                0 AS valor_receita,
-                0 AS valor_despesa,
-                s.ano,
-                s.cod_formato,
-                'REALIZADO_SEM_PLANEJAMENTO' AS origem
-            FROM importacao_matriculas_staging s
-            WHERE s.id = ANY($1::bigint[])
-              AND s.status = 'PENDENTE'
-              AND s.cr IS NOT NULL
-              AND s.cod_uo IS NOT NULL
-              AND s.cod_programa IS NOT NULL
-              AND s.cod_modalidade IS NOT NULL
-              AND s.cod_formato IS NOT NULL
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM ofertas_programas o
-                  WHERE o.ano = s.ano
-                    AND o.cr = s.cr
-                    AND COALESCE(o.cod_uo, 0) = COALESCE(s.cod_uo, 0)
-                    AND COALESCE(o.cod_modalidade, 0) = COALESCE(s.cod_modalidade, 0)
-                    AND COALESCE(o.cod_programa, 0) = COALESCE(s.cod_programa, 0)
-                    AND COALESCE(o.cod_formato, 0) = COALESCE(s.cod_formato, 0)
-              )
-            """,
-            ids
-        )
-
-        await conn.execute(
-            """
-            UPDATE importacao_matriculas_staging s
-            SET
-                cod_oferta_resolvido = o.codigo,
-                status = 'RESOLVIDO',
-                erro = NULL
-            FROM ofertas_programas o
-            WHERE s.id = ANY($1::bigint[])
-              AND s.status = 'PENDENTE'
-              AND o.ano = s.ano
-              AND o.cr = s.cr
-              AND COALESCE(o.cod_uo,0)=COALESCE(s.cod_uo,0)
-              AND COALESCE(o.cod_modalidade,0)=COALESCE(s.cod_modalidade,0)
-              AND COALESCE(o.cod_programa,0)=COALESCE(s.cod_programa,0)
-              AND COALESCE(o.cod_formato,0)=COALESCE(s.cod_formato,0)
-            """,
-            ids
-        )
-
-        await conn.execute(
-            """
-            UPDATE importacao_matriculas_staging
-            SET status = 'ERRO',
-                erro = 'Oferta não encontrada para ano, CR, UO, programa, modalidade e formato.'
-            WHERE id = ANY($1::bigint[])
-            AND status = 'PENDENTE'
-            """,
-            ids
-        )
-
-        await conn.execute(
-            """
-            INSERT INTO realizado_programas (
-                cod_oferta,
-                ano,
-                mes,
-                matriculas_real,
-                ha_real,
-                receita_real,
-                despesa_real,
-                cod_programa
-            )
-            SELECT
-                cod_oferta_resolvido,
-                ano,
-                mes,
-                SUM(valor) AS matriculas_real,
-                0,
-                0,
-                0,
-                MAX(cod_programa)
-            FROM importacao_matriculas_staging
-            WHERE lote_id = $1
-            AND status = 'RESOLVIDO'
-            AND cod_oferta_resolvido IS NOT NULL
-            GROUP BY
-                cod_oferta_resolvido,
-                ano,
-                mes
-            ON CONFLICT (cod_oferta, ano, mes)
-            DO UPDATE SET
-                matriculas_real = EXCLUDED.matriculas_real,
-                cod_programa = COALESCE(realizado_programas.cod_programa, EXCLUDED.cod_programa);
-            """,
-            lote_id
-        )
-
-        resumo = await conn.fetchrow(
-            """
-            SELECT
-                COUNT(*) FILTER (WHERE status = 'RESOLVIDO') AS resolvidos,
-                COUNT(*) FILTER (WHERE status = 'AMBIGUO') AS ambiguos,
-                COUNT(*) FILTER (WHERE status = 'ERRO') AS erros
-            FROM importacao_matriculas_staging
-            WHERE id = ANY($1::bigint[])
-            """,
-            ids
-        )
-
-        processadas = await conn.fetchval(
-            """
-            SELECT COUNT(*)
-            FROM importacao_matriculas_staging
-            WHERE lote_id = $1
-              AND status IN ('RESOLVIDO', 'AMBIGUO', 'ERRO')
-            """,
-            lote_id
-        )
-
-        await conn.execute(
-            """
-            UPDATE importacao_matriculas_lotes
-            SET processadas = $2
-            WHERE id = $1
-            """,
-            lote_id,
-            processadas
-        )
-
-    return {
-        "ok": True,
-        "lote_id": lote_id,
-        "linhas_avaliadas": len(ids),
-        "atualizadas": resumo["resolvidos"] or 0,
-        "ambiguas": resumo["ambiguos"] or 0,
-        "erros": resumo["erros"] or 0,
-    }
-
 @router.post("/importacoes/receita")
-async def importar_receita(request: Request, arquivo: UploadFile = File(...), ano_referencia: int = 2026):
+async def importar_receita(
+    request: Request,
+    arquivo: UploadFile = File(...),
+    ano_referencia: int = 2026
+):
     if not arquivo.filename:
-        raise HTTPException(status_code=400, detail="Arquivo não informado.")
+        raise HTTPException(
+            status_code=400,
+            detail="Arquivo não informado."
+        )
 
     nome = arquivo.filename.lower()
+
     if not (nome.endswith(".xlsx") or nome.endswith(".xls")):
-        raise HTTPException(status_code=400, detail="Envie um arquivo Excel .xlsx ou .xls.")
+        raise HTTPException(
+            status_code=400,
+            detail="Envie um arquivo Excel .xlsx ou .xls."
+        )
 
     conteudo = await arquivo.read()
 
     try:
         df = pd.read_excel(io.BytesIO(conteudo))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Erro ao ler Excel: {e}")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Erro ao ler Excel: {e}"
+        )
 
-    df.columns = [str(c).replace("\xa0", " ").strip().lower() for c in df.columns]
+    df.columns = [
+        str(c).replace("\xa0", " ").strip().lower()
+        for c in df.columns
+    ]
 
     colunas_obrigatorias = [
         "cr",
@@ -1946,226 +2763,338 @@ async def importar_receita(request: Request, arquivo: UploadFile = File(...), an
         "programa",
     ]
 
-    faltantes = [c for c in colunas_obrigatorias if c not in df.columns]
+    faltantes = [
+        c for c in colunas_obrigatorias
+        if c not in df.columns
+    ]
+
     if faltantes:
         raise HTTPException(
             status_code=400,
-            detail=f"Colunas obrigatórias ausentes no Excel: {', '.join(faltantes)}"
+            detail=(
+                "Colunas obrigatórias ausentes no Excel: "
+                f"{', '.join(faltantes)}"
+            )
         )
+
+    # CRs auxiliares autorizados exclusivamente para Receita.
+    CRS_AUXILIARES_RECEITA = {
+        "30295010101002",
+        "30295010101003",
+        "30295010101005",
+        "30295010301001",
+        "30295010301002",
+        "30210010101001",
+        "31101010107001",
+        "30295010202001",
+    }
 
     pool = request.app.state.pool
 
     async with pool.acquire() as conn:
         async with conn.transaction():
+
             lote = await conn.fetchrow(
                 """
                 INSERT INTO importacao_receita_lotes (
-                    nome_arquivo, ano_referencia, status,
-                    linhas_importadas, validas, invalidas, processadas
+                    nome_arquivo,
+                    ano_referencia,
+                    status,
+                    linhas_importadas,
+                    validas,
+                    invalidas,
+                    processadas
                 )
                 VALUES ($1, $2, 'IMPORTADO', 0, 0, 0, 0)
                 RETURNING id
                 """,
                 arquivo.filename,
-                ano_referencia,
+                ano_referencia
             )
+
             lote_id = lote["id"]
 
-            cr_formato_rows = await conn.fetch(
+            # Carregar o cadastro completo dos CRs.
+            cr_cadastro_map = {}
+
+            cr_cadastrados = await conn.fetch(
                 """
                 SELECT
                     TRIM(cr::text) AS cr,
-                    cod_formato
+                    cod_programa,
+                    cod_modalidade,
+                    cod_formato,
+                    cod_financiamento
                 FROM cr_planejamento
                 WHERE cr IS NOT NULL
-                AND cod_formato IS NOT NULL
                 """
             )
 
-            cr_formato_map = {
-                str(row["cr"]).strip(): row["cod_formato"]
-                for row in cr_formato_rows
-            }
+            for cadastro in cr_cadastrados:
+                chave = str(cadastro["cr"]).strip()
 
-            # =========================================================
-            # OFERTAS AUXILIARES / REALIZADO SEM PLANEJAMENTO
-            # Permite reconhecer CRs que já possuem oferta criada
-            # diretamente no realizado, mesmo sem cr_planejamento.
-            # =========================================================
-            ofertas_auxiliares = {
-                (
-                    row["ano"],
-                    str(row["cr"]).strip(),
-                    row["cod_uo"]
-                )
-                for row in await conn.fetch(
-                    """
-                    SELECT DISTINCT
-                        ano,
-                        TRIM(cr::text) AS cr,
-                        cod_uo
-                    FROM ofertas_programas
-                    WHERE origem = 'REALIZADO_SEM_PLANEJAMENTO'
-                    AND cr IS NOT NULL
-                    AND cod_uo IS NOT NULL
-                    """
-                )
-            }
-
-            # CRs de gestão/apoio autorizados a existir
-            # sem cadastro em cr_planejamento.
-            CRS_AUXILIARES_RECEITA = {
-                "30295010101002",  # GESTAO DA UO EP
-                "30295010101003",  # ATENDIMENTO AO CLIENTE EP
-                "30295010101005",  # INFRAESTRUTURA EP
-                "30295010301001",  # ETD EDUCACAO - FUNCOES ADMINISTRATIVAS
-                "30295010301002",  # ETD EDUCACAO - FUNCOES DE NEGOCIO
-            }
-
-            # =========================================================
-            # DIAGNÓSTICO TEMPORÁRIO - CR x cr_planejamento
-            # Remover depois da validação.
-            # =========================================================
-            crs_excel = set()
-
-            for _, row_diag in df.iterrows():
-                cr_diag = norm_cr(row_diag.get("cr"))
-
-                if cr_diag:
-                    crs_excel.add(str(cr_diag).strip())
-
-            crs_encontrados = {
-                cr_diag
-                for cr_diag in crs_excel
-                if cr_diag in cr_formato_map
-            }
-
-            crs_nao_encontrados = sorted(
-                crs_excel - crs_encontrados
-            )
-
-            print("========== DIAGNÓSTICO RECEITA ==========")
-            print(f"CRs distintos no Excel: {len(crs_excel)}")
-            print(f"CRs encontrados no mapa: {len(crs_encontrados)}")
-            print(f"CRs NÃO encontrados no mapa: {len(crs_nao_encontrados)}")
-            print(f"CRs não encontrados: {crs_nao_encontrados}")
-            print("=========================================")
+                cr_cadastro_map.setdefault(
+                    chave, []
+                ).append(cadastro)
 
             registros = []
             total_validas = 0
             total_invalidas = 0
 
+            total_auxiliares = 0
+            total_auxiliares_validos = 0
+
+            crs_excel = set()
+            crs_nao_cadastrados = set()
+
             for idx, row in df.iterrows():
+
                 linha_numero = idx + 2
 
                 cr = norm_cr(row.get("cr"))
-                descricao_cr = norm_text(row.get("descricao_cr"))
+                descricao_cr = norm_text(
+                    row.get("descricao_cr")
+                )
+
                 valor_raw = row.get("valor")
                 mes_raw = row.get("mes")
                 ano_raw = row.get("ano")
-                cod_uo_raw = row.get("cod_uo")
-                cod_modalidade_raw = row.get("cod_modalidade")
-                cod_programa_raw = row.get("cod_programa")
-                programa = norm_text(row.get("programa"))
 
-                linha_vazia = (
-                    not cr
-                    and not descricao_cr
-                    and pd.isna(valor_raw)
-                    and pd.isna(mes_raw)
-                    and pd.isna(ano_raw)
-                    and pd.isna(cod_uo_raw)
-                    and pd.isna(cod_modalidade_raw)
-                    and pd.isna(cod_programa_raw)
-                    and not programa
+                cod_uo_raw = row.get("cod_uo")
+
+                cod_modalidade_raw = row.get(
+                    "cod_modalidade"
                 )
-                if linha_vazia:
+
+                cod_programa_raw = row.get(
+                    "cod_programa"
+                )
+
+                programa = norm_text(
+                    row.get("programa")
+                )
+
+                # Ignorar linhas sem valor de receita.
+                if (
+                    pd.isna(valor_raw)
+                    or str(valor_raw).strip() == ""
+                ):
                     continue
 
                 erros = []
 
                 valor = None
-                mes = None
-                ano = None
-                cod_uo = None
-                cod_modalidade = None
-                cod_programa = None
                 cod_formato = None
 
-                if not cr:
-                    erros.append("CR não informado")
+                cr_auxiliar = (
+                    cr in CRS_AUXILIARES_RECEITA
+                )
 
-                # Busca o formato do CR no planejamento
                 if cr:
-                    cr_chave = str(cr).strip()
-                    cod_formato = cr_formato_map.get(cr_chave)
+                    crs_excel.add(cr)
 
+                if cr_auxiliar:
+                    total_auxiliares += 1
+
+                # Validação dos valores monetários.
                 try:
-                    if pd.isna(valor_raw) or valor_raw in ("", None):
-                        continue
-                    else:
-                        if isinstance(valor_raw, (int, float)):
-                            valor = Decimal(str(valor_raw))
-                        else:
-                            s_valor = str(valor_raw).strip().replace("\xa0", "")
-                            if "," in s_valor and "." in s_valor:
-                                s_valor = s_valor.replace(".", "").replace(",", ".")
-                            elif "," in s_valor:
-                                s_valor = s_valor.replace(",", ".")
-                            valor = Decimal(s_valor)
-                except Exception:
-                    erros.append("Valor inválido")
+                    s_valor = (
+                        str(valor_raw)
+                        .strip()
+                        .replace("\xa0", "")
+                    )
 
-                try:
-                    mes = norm_int(mes_raw)
-                    if mes is None or mes < 1 or mes > 12:
-                        erros.append("Mês inválido")
-                except Exception:
-                    erros.append("Mês inválido")
-
-                try:
-                    ano = norm_int(ano_raw) if not pd.isna(ano_raw) else ano_referencia
-                    if ano is None:
-                        ano = ano_referencia
-                except Exception:
-                    erros.append("Ano inválido")
-
-                try:
-                    cod_uo = norm_int(cod_uo_raw) if not pd.isna(cod_uo_raw) else None
-                except Exception:
-                    erros.append("cod_uo inválido")
-
-                # Validação do CR após ano e UO estarem normalizados
-                if cr and cod_formato is None:
-                    cr_chave = str(cr).strip()
-
-                    possui_oferta_auxiliar = (
-                        ano,
-                        cr_chave,
-                        cod_uo
-                    ) in ofertas_auxiliares
-
-                    cr_auxiliar_autorizado = cr_chave in CRS_AUXILIARES_RECEITA
-
-                    if not possui_oferta_auxiliar and not cr_auxiliar_autorizado:
-                        erros.append(
-                            "CR não cadastrado em cr_planejamento ou sem cod_formato"
+                    if "," in s_valor and "." in s_valor:
+                        s_valor = (
+                            s_valor
+                            .replace(".", "")
+                            .replace(",", ".")
                         )
 
-                try:
-                    cod_modalidade = norm_int(cod_modalidade_raw) if not pd.isna(cod_modalidade_raw) else None
-                except Exception:
-                    erros.append("cod_modalidade inválido")
+                    elif "," in s_valor:
+                        s_valor = s_valor.replace(",", ".")
 
-                try:
-                    cod_programa = norm_int(cod_programa_raw) if not pd.isna(cod_programa_raw) else None
+                    valor_decimal = Decimal(s_valor)
+
+                    if not valor_decimal.is_finite():
+                        erros.append(
+                            "Valor de receita não finito"
+                        )
+
+                    else:
+                        valor = valor_decimal
+
+                    valor = valor.quantize(
+                        Decimal("0.01"),
+                        rounding=ROUND_HALF_UP
+                    )
+
                 except Exception:
-                    erros.append("cod_programa inválido")
+                    erros.append(
+                        "Valor de receita inválido"
+                    )
+
+                # Validação estrita dos códigos numéricos.
+                def validar_inteiro(
+                    raw,
+                    campo,
+                    obrigatorio=True
+                ):
+                    if (
+                        pd.isna(raw)
+                        or str(raw).strip() == ""
+                    ):
+                        if obrigatorio:
+                            erros.append(
+                                f"{campo} não informado"
+                            )
+
+                        return None
+
+                    try:
+                        numero = Decimal(
+                            str(raw)
+                            .strip()
+                            .replace("\xa0", "")
+                            .replace(",", ".")
+                        )
+
+                        if not numero.is_finite():
+                            erros.append(
+                                f"{campo} inválido"
+                            )
+                            return None
+
+                        if numero != numero.to_integral_value():
+                            erros.append(
+                                f"{campo} fracionário"
+                            )
+                            return None
+
+                        return int(numero)
+
+                    except Exception:
+                        erros.append(
+                            f"{campo} inválido"
+                        )
+                        return None
+
+                # Validar competência.
+                mes = validar_inteiro(
+                    mes_raw,
+                    "Mês"
+                )
+
+                if mes is not None and not 1 <= mes <= 12:
+                    erros.append(
+                        "Mês fora do intervalo de 1 a 12"
+                    )
+
+                ano = validar_inteiro(
+                    ano_raw,
+                    "Ano"
+                )
+
+                if (
+                    ano is not None
+                    and ano != ano_referencia
+                ):
+                    erros.append(
+                        f"Ano {ano} diferente do ano de "
+                        f"referência {ano_referencia}"
+                    )
+
+                # Unidade operacional obrigatória
+                # para todos os tipos de CR.
+                cod_uo = validar_inteiro(
+                    cod_uo_raw,
+                    "cod_uo"
+                )
+
+                # Programa e modalidade são opcionais
+                # exclusivamente para os CRs auxiliares.
+                cod_modalidade = validar_inteiro(
+                    cod_modalidade_raw,
+                    "cod_modalidade",
+                    obrigatorio=not cr_auxiliar
+                )
+
+                cod_programa = validar_inteiro(
+                    cod_programa_raw,
+                    "cod_programa",
+                    obrigatorio=not cr_auxiliar
+                )
+
+                # Validação cadastral do CR.
+                if not cr:
+                    erros.append(
+                        "CR não informado"
+                    )
+
+                elif cr_auxiliar:
+                    # A vinculação será realizada por
+                    # ano + CR + unidade operacional.
+                    # Não exigir cadastro em cr_planejamento.
+                    cod_formato = None
+
+                elif cr not in cr_cadastro_map:
+                    crs_nao_cadastrados.add(cr)
+
+                    erros.append(
+                        f"CR {cr} não cadastrado "
+                        "em cr_planejamento"
+                    )
+
+                elif (
+                    cod_programa is not None
+                    and cod_modalidade is not None
+                ):
+                    cadastros_compativeis = [
+                        cadastro
+                        for cadastro in cr_cadastro_map[cr]
+                        if (
+                            cadastro["cod_programa"]
+                            == cod_programa
+                            and cadastro["cod_modalidade"]
+                            == cod_modalidade
+                        )
+                    ]
+
+                    if not cadastros_compativeis:
+                        erros.append(
+                            f"CR {cr} incompatível com "
+                            f"o programa {cod_programa} "
+                            f"e a modalidade {cod_modalidade}"
+                        )
+
+                    elif len(cadastros_compativeis) > 1:
+                        erros.append(
+                            f"CR {cr} com cadastro ambíguo "
+                            "em cr_planejamento"
+                        )
+
+                    else:
+                        cadastro = cadastros_compativeis[0]
+
+                        cod_formato = cadastro["cod_formato"]
+
+                        if cod_formato is None:
+                            erros.append(
+                                f"CR {cr} sem formato cadastrado"
+                            )
+
+                        # O financiamento será validado
+                        # no processamento quando for
+                        # necessário criar uma nova oferta.
 
                 status = "PENDENTE" if not erros else "ERRO"
 
                 if status == "PENDENTE":
                     total_validas += 1
+
+                    if cr_auxiliar:
+                        total_auxiliares_validos += 1
+
                 else:
                     total_invalidas += 1
 
@@ -2182,9 +3111,9 @@ async def importar_receita(request: Request, arquivo: UploadFile = File(...), an
                     cod_programa,
                     cod_formato,
                     programa,
-                    None,  # cod_oferta_resolvido
+                    None,
                     status,
-                    "; ".join(erros) if erros else None,
+                    "; ".join(erros) if erros else None
                 ))
 
             if registros:
@@ -2208,7 +3137,9 @@ async def importar_receita(request: Request, arquivo: UploadFile = File(...), an
                         erro
                     )
                     VALUES (
-                        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15
+                        $1,$2,$3,$4,$5,
+                        $6,$7,$8,$9,$10,
+                        $11,$12,$13,$14,$15
                     )
                     """,
                     registros
@@ -2217,7 +3148,8 @@ async def importar_receita(request: Request, arquivo: UploadFile = File(...), an
             await conn.execute(
                 """
                 UPDATE importacao_receita_lotes
-                SET linhas_importadas = $2,
+                SET
+                    linhas_importadas = $2,
                     validas = $3,
                     invalidas = $4
                 WHERE id = $1
@@ -2236,138 +3168,831 @@ async def importar_receita(request: Request, arquivo: UploadFile = File(...), an
         "validas": total_validas,
         "invalidas": total_invalidas,
 
-        # diagnóstico temporário
+        "registros_auxiliares": total_auxiliares,
+        "registros_auxiliares_validos": total_auxiliares_validos,
+        "registros_auxiliares_invalidos": (
+            total_auxiliares - total_auxiliares_validos
+        ),
+
         "diagnostico_cr": {
             "crs_excel": len(crs_excel),
-            "crs_encontrados": len(crs_encontrados),
-            "crs_nao_encontrados": len(crs_nao_encontrados),
-            "lista_nao_encontrados": crs_nao_encontrados,
+            "crs_encontrados": len(
+                crs_excel.intersection(cr_cadastro_map)
+            ),
+            "crs_auxiliares_autorizados": len(
+                crs_excel.intersection(CRS_AUXILIARES_RECEITA)
+            ),
+            "crs_nao_encontrados": len(crs_nao_cadastrados),
+            "lista_nao_encontrados": sorted(
+                crs_nao_cadastrados
+            ),
         },
     }
 
 @router.post("/importacoes/receita/processar/{lote_id}")
 async def processar_receita(request: Request, lote_id: int):
+
     pool = request.app.state.pool
     batch_size = 200
 
+    CRS_AUXILIARES_RECEITA = {
+        "30295010101002",
+        "30295010101003",
+        "30295010101005",
+        "30295010301001",
+        "30295010301002",
+        "30210010101001",
+        "31101010107001",
+        "30295010202001",
+    }
+
     async with pool.acquire() as conn:
-        lote = await conn.fetchrow(
-            """
-            SELECT *
-            FROM importacao_receita_lotes
-            WHERE id = $1
-            """,
-            lote_id
-        )
+        async with conn.transaction():
 
-        if not lote:
-            raise HTTPException(status_code=404, detail="Lote não encontrado.")
+            # =====================================================
+            # 1. VALIDAR O LOTE
+            # =====================================================
 
-        await conn.execute(
-            """
-            UPDATE importacao_receita_lotes
-            SET status = 'PROCESSANDO',
-                processado_em = NULL
-            WHERE id = $1
-            """,
-            lote_id
-        )
-
-        ids_rows = await conn.fetch(
-            """
-            SELECT id
-            FROM importacao_receita_staging
-            WHERE lote_id = $1
-                AND status = 'PENDENTE'
-            ORDER BY id
-            LIMIT $2
-            """,
-            lote_id,
-            batch_size
-        )
-
-        ids = [r["id"] for r in ids_rows]
-
-        # =========================================================
-        # SNAPSHOT DE RECEITA
-        # No início do processamento do lote, limpa a receita
-        # realizada dos anos presentes no lote para reconstruí-la
-        # exclusivamente com o snapshot atual.
-        #
-        # Executa somente antes do primeiro batch.
-        # Não altera matrículas, hora-aluno ou despesa.
-        # =========================================================
-        ja_processadas = await conn.fetchval(
-            """
-            SELECT COUNT(*)
-            FROM importacao_receita_staging
-            WHERE lote_id = $1
-            AND status IN ('RESOLVIDO', 'AMBIGUO')
-            """,
-            lote_id
-        )
-
-        if (ja_processadas or 0) == 0:
-            await conn.execute(
+            lote = await conn.fetchrow(
                 """
-                UPDATE realizado_programas rp
-                SET receita_real = NULL
-                WHERE rp.ano IN (
-                    SELECT DISTINCT ano
+                SELECT *
+                FROM importacao_receita_lotes
+                WHERE id = $1
+                FOR UPDATE
+                """,
+                lote_id
+            )
+
+            if not lote:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Lote não encontrado."
+                )
+
+            if lote["status"] in (
+                "PROCESSADO",
+                "PROCESSADO_COM_ERRO"
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"O lote {lote_id} já foi finalizado "
+                        f"com status {lote['status']}. "
+                        "Realize uma nova importação."
+                    )
+                )
+
+            if lote["status"] not in (
+                "IMPORTADO",
+                "PROCESSANDO"
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Status de lote incompatível: "
+                        f"{lote['status']}."
+                    )
+                )
+
+            ano = int(lote["ano_referencia"])
+
+            # Mesmo bloqueio utilizado por Matrículas e HA.
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock($1::bigint)",
+                9100000000 + ano
+            )
+
+            # Impedir publicação de lote antigo.
+            lote_posterior = await conn.fetchval(
+                """
+                SELECT MAX(id)
+                FROM importacao_receita_lotes
+                WHERE ano_referencia = $1
+                  AND id > $2
+                  AND status = 'PROCESSADO'
+                """,
+                ano,
+                lote_id
+            )
+
+            if lote_posterior is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"O lote {lote_id} não pode ser publicado, "
+                        f"pois o lote mais recente {lote_posterior} "
+                        "já foi publicado para o mesmo ano."
+                    )
+                )
+
+            # =====================================================
+            # 2. VALIDAR A INTEGRIDADE DO STAGING
+            # =====================================================
+
+            totais = await conn.fetchrow(
+                """
+                SELECT
+                    COUNT(*) AS total,
+                    COUNT(*) FILTER (
+                        WHERE status = 'RESOLVIDO'
+                    ) AS resolvidos,
+                    COUNT(*) FILTER (
+                        WHERE status = 'PENDENTE'
+                    ) AS pendentes,
+                    COUNT(*) FILTER (
+                        WHERE status = 'AMBIGUO'
+                    ) AS ambiguos,
+                    COUNT(*) FILTER (
+                        WHERE status = 'ERRO'
+                    ) AS erros
+                FROM importacao_receita_staging
+                WHERE lote_id = $1
+                """,
+                lote_id
+            )
+
+            if totais["total"] == 0:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Lote sem registros para processamento."
+                )
+
+            if totais["total"] != lote["linhas_importadas"]:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Quantidade de registros no staging "
+                        "diverge da quantidade importada."
+                    )
+                )
+
+            if (
+                totais["erros"] > 0
+                or totais["ambiguos"] > 0
+            ):
+
+                processadas = (
+                    totais["resolvidos"]
+                    + totais["ambiguos"]
+                    + totais["erros"]
+                )
+
+                await conn.execute(
+                    """
+                    UPDATE importacao_receita_lotes
+                    SET status = 'PROCESSADO_COM_ERRO',
+                        processadas = $2,
+                        processado_em = NOW()
+                    WHERE id = $1
+                    """,
+                    lote_id,
+                    processadas
+                )
+
+                return {
+                    "ok": True,
+                    "lote_id": lote_id,
+                    "linhas_avaliadas": 0,
+                    "atualizadas": 0,
+                    "ambiguas": int(totais["ambiguos"]),
+                    "erros": int(totais["erros"]),
+                    "publicado": False,
+                    "status_lote": "PROCESSADO_COM_ERRO",
+                    "total_registros": int(totais["total"]),
+                    "total_resolvidos": int(totais["resolvidos"]),
+                    "total_pendentes": int(totais["pendentes"]),
+                    "mensagem": (
+                        "Publicação bloqueada. "
+                        "O lote possui registros inválidos "
+                        "ou ambíguos."
+                    )
+                }
+
+            if (
+                totais["resolvidos"] + totais["pendentes"]
+                != totais["total"]
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Lote contém status de staging incompatíveis."
+                )
+
+            # =====================================================
+            # 3. VALIDAR ANO E COMPETÊNCIAS
+            # =====================================================
+
+            periodo_invalido = await conn.fetchval(
+                """
+                SELECT COUNT(*)
+                FROM importacao_receita_staging
+                WHERE lote_id = $1
+                  AND (
+                      ano IS DISTINCT FROM $2
+                      OR mes IS NULL
+                      OR mes NOT BETWEEN 1 AND 12
+                      OR valor IS NULL
+                      OR valor::text IN (
+                          'NaN', 'Infinity', '-Infinity'
+                      )
+                  )
+                """,
+                lote_id,
+                ano
+            )
+
+            if periodo_invalido > 0:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"O lote possui {periodo_invalido} "
+                        "registro(s) com ano, mês ou valor inválido."
+                    )
+                )
+
+            meses_rows = await conn.fetch(
+                """
+                SELECT DISTINCT mes
+                FROM importacao_receita_staging
+                WHERE lote_id = $1
+                ORDER BY mes
+                """,
+                lote_id
+            )
+
+            meses_importados = [
+                r["mes"] for r in meses_rows
+            ]
+
+            if not meses_importados:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Lote sem competências válidas."
+                )
+
+            ultimo_mes = max(meses_importados)
+
+            meses_esperados = list(
+                range(1, ultimo_mes + 1)
+            )
+
+            if meses_importados != meses_esperados:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "A importação deve ser acumulada "
+                        "desde janeiro. "
+                        f"Competências esperadas: {meses_esperados}. "
+                        f"Competências encontradas: {meses_importados}."
+                    )
+                )
+
+            # =====================================================
+            # 4. SELECIONAR REGISTROS PENDENTES
+            # =====================================================
+
+            registros = await conn.fetch(
+                """
+                SELECT *
+                FROM importacao_receita_staging
+                WHERE lote_id = $1
+                  AND status = 'PENDENTE'
+                ORDER BY id
+                LIMIT $2
+                """,
+                lote_id,
+                batch_size
+            )
+
+            # =====================================================
+            # 5. VINCULAR OFERTAS SEM PUBLICAR RECEITA
+            # =====================================================
+
+            if registros:
+
+                await conn.execute(
+                    """
+                    UPDATE importacao_receita_lotes
+                    SET status = 'PROCESSANDO',
+                        processado_em = NULL
+                    WHERE id = $1
+                    """,
+                    lote_id
+                )
+
+                atualizadas = 0
+                ambiguas = 0
+                erros = 0
+
+                for s in registros:
+
+                    sid = s["id"]
+
+                    cr_auxiliar = (
+                        str(s["cr"]).strip()
+                        in CRS_AUXILIARES_RECEITA
+                    )
+
+                    cod_oferta = None
+
+                    # ---------------------------------------------
+                    # CRs AUXILIARES
+                    # Vinculação por ano + CR + UO.
+                    # ---------------------------------------------
+
+                    if cr_auxiliar:
+
+                        candidatos = await conn.fetch(
+                            """
+                            SELECT codigo
+                            FROM ofertas_programas
+                            WHERE ano = $1
+                              AND cr = $2
+                              AND cod_uo = $3
+                            ORDER BY codigo
+                            LIMIT 2
+                            """,
+                            s["ano"],
+                            s["cr"],
+                            s["cod_uo"]
+                        )
+
+                    # ---------------------------------------------
+                    # CRs REGULARES
+                    # Vinculação pela combinação exata.
+                    # ---------------------------------------------
+
+                    else:
+
+                        candidatos = await conn.fetch(
+                            """
+                            SELECT codigo
+                            FROM ofertas_programas
+                            WHERE ano = $1
+                              AND cr = $2
+                              AND cod_uo = $3
+                              AND cod_programa
+                                  IS NOT DISTINCT FROM $4
+                              AND cod_modalidade
+                                  IS NOT DISTINCT FROM $5
+                              AND cod_formato
+                                  IS NOT DISTINCT FROM $6
+                            ORDER BY codigo
+                            LIMIT 2
+                            """,
+                            s["ano"],
+                            s["cr"],
+                            s["cod_uo"],
+                            s["cod_programa"],
+                            s["cod_modalidade"],
+                            s["cod_formato"]
+                        )
+
+                    # Mais de uma oferta compatível.
+                    if len(candidatos) > 1:
+
+                        await conn.execute(
+                            """
+                            UPDATE importacao_receita_staging
+                            SET status = 'AMBIGUO',
+                                erro = $2
+                            WHERE id = $1
+                            """,
+                            sid,
+                            (
+                                "Mais de uma oferta encontrada "
+                                "para a combinação informada."
+                            )
+                        )
+
+                        ambiguas += 1
+                        continue
+
+                    # Reutilizar oferta existente.
+                    if len(candidatos) == 1:
+
+                        cod_oferta = candidatos[0]["codigo"]
+
+                    # ---------------------------------------------
+                    # CRIAR NOVA OFERTA AUXILIAR
+                    # ---------------------------------------------
+
+                    elif cr_auxiliar:
+
+                        cod_oferta = await conn.fetchval(
+                            """
+                            INSERT INTO ofertas_programas (
+                                cod_uo,
+                                cr,
+                                cod_programa,
+                                cod_modalidade,
+                                cod_financiamento,
+                                qtd_matriculas,
+                                qtd_hora_aluno,
+                                valor_receita,
+                                valor_despesa,
+                                ano,
+                                cod_formato,
+                                origem
+                            )
+                            VALUES (
+                                $1,
+                                $2,
+                                NULL,
+                                NULL,
+                                NULL,
+                                0,
+                                0,
+                                0,
+                                0,
+                                $3,
+                                NULL,
+                                'REALIZADO_SEM_PLANEJAMENTO'
+                            )
+                            RETURNING codigo
+                            """,
+                            s["cod_uo"],
+                            s["cr"],
+                            s["ano"]
+                        )
+
+                    # ---------------------------------------------
+                    # CRIAR NOVA OFERTA REGULAR
+                    # ---------------------------------------------
+
+                    else:
+
+                        cadastros = await conn.fetch(
+                            """
+                            SELECT cod_financiamento
+                            FROM cr_planejamento
+                            WHERE cr = $1
+                              AND cod_programa = $2
+                              AND cod_modalidade = $3
+                              AND cod_formato = $4
+                            LIMIT 2
+                            """,
+                            s["cr"],
+                            s["cod_programa"],
+                            s["cod_modalidade"],
+                            s["cod_formato"]
+                        )
+
+                        if (
+                            len(cadastros) != 1
+                            or cadastros[0]["cod_financiamento"]
+                               is None
+                        ):
+
+                            await conn.execute(
+                                """
+                                UPDATE importacao_receita_staging
+                                SET status = 'ERRO',
+                                    erro = $2
+                                WHERE id = $1
+                                """,
+                                sid,
+                                (
+                                    "Cadastro do CR inexistente, "
+                                    "ambíguo ou sem financiamento "
+                                    "para criação de nova oferta."
+                                )
+                            )
+
+                            erros += 1
+                            continue
+
+                        cod_financiamento = (
+                            cadastros[0]["cod_financiamento"]
+                        )
+
+                        cod_oferta = await conn.fetchval(
+                            """
+                            INSERT INTO ofertas_programas (
+                                cod_uo,
+                                cr,
+                                cod_programa,
+                                cod_modalidade,
+                                cod_financiamento,
+                                qtd_matriculas,
+                                qtd_hora_aluno,
+                                valor_receita,
+                                valor_despesa,
+                                ano,
+                                cod_formato,
+                                origem
+                            )
+                            VALUES (
+                                $1,
+                                $2,
+                                $3,
+                                $4,
+                                $7,
+                                0,
+                                0,
+                                0,
+                                0,
+                                $5,
+                                $6,
+                                'REALIZADO_SEM_PLANEJAMENTO'
+                            )
+                            RETURNING codigo
+                            """,
+                            s["cod_uo"],
+                            s["cr"],
+                            s["cod_programa"],
+                            s["cod_modalidade"],
+                            s["ano"],
+                            s["cod_formato"],
+                            cod_financiamento
+                        )
+
+                    if cod_oferta is None:
+
+                        await conn.execute(
+                            """
+                            UPDATE importacao_receita_staging
+                            SET status = 'ERRO',
+                                erro = 'Oferta não localizada.'
+                            WHERE id = $1
+                            """,
+                            sid
+                        )
+
+                        erros += 1
+                        continue
+
+                    # Registrar somente a vinculação.
+                    # Não publicar receita nesta etapa.
+
+                    await conn.execute(
+                        """
+                        UPDATE importacao_receita_staging
+                        SET cod_oferta_resolvido = $2,
+                            status = 'RESOLVIDO',
+                            erro = NULL
+                        WHERE id = $1
+                        """,
+                        sid,
+                        cod_oferta
+                    )
+
+                    atualizadas += 1
+
+                processadas = await conn.fetchval(
+                    """
+                    SELECT COUNT(*)
                     FROM importacao_receita_staging
                     WHERE lote_id = $1
-                    AND ano IS NOT NULL
+                      AND status IN (
+                          'RESOLVIDO',
+                          'AMBIGUO',
+                          'ERRO'
+                      )
+                    """,
+                    lote_id
                 )
-                """,
-                lote_id
-            )
 
-        if not ids:
-            processadas = await conn.fetchval(
+                await conn.execute(
+                    """
+                    UPDATE importacao_receita_lotes
+                    SET status = 'PROCESSANDO',
+                        processadas = $2,
+                        processado_em = NULL
+                    WHERE id = $1
+                    """,
+                    lote_id,
+                    processadas
+                )
+
+                return {
+                    "ok": True,
+                    "lote_id": lote_id,
+                    "linhas_avaliadas": len(registros),
+                    "atualizadas": atualizadas,
+                    "ambiguas": ambiguas,
+                    "erros": erros,
+                    "publicado": False,
+                    "status_lote": "PROCESSANDO"
+                }
+
+            # =====================================================
+            # 6. VALIDAR TODAS AS VINCULAÇÕES
+            # =====================================================
+
+            if totais["resolvidos"] != totais["total"]:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Nem todos os registros foram vinculados. "
+                        "Publicação bloqueada."
+                    )
+                )
+
+            vinculos_invalidos = await conn.fetchval(
                 """
                 SELECT COUNT(*)
-                FROM importacao_receita_staging
-                WHERE lote_id = $1
-                    AND status IN ('RESOLVIDO', 'AMBIGUO', 'ERRO')
+                FROM importacao_receita_staging s
+                LEFT JOIN ofertas_programas o
+                    ON o.codigo = s.cod_oferta_resolvido
+                WHERE s.lote_id = $1
+                  AND (
+                      s.cod_oferta_resolvido IS NULL
+                      OR o.codigo IS NULL
+                      OR o.ano IS DISTINCT FROM s.ano
+                      OR o.cr IS DISTINCT FROM s.cr
+                      OR o.cod_uo IS DISTINCT FROM s.cod_uo
+                      OR (
+                          NOT (s.cr = ANY($2::text[]))
+                          AND (
+                              o.cod_programa
+                                  IS DISTINCT FROM s.cod_programa
+                              OR o.cod_modalidade
+                                  IS DISTINCT FROM s.cod_modalidade
+                              OR o.cod_formato
+                                  IS DISTINCT FROM s.cod_formato
+                          )
+                      )
+                  )
                 """,
-                lote_id
+                lote_id,
+                sorted(CRS_AUXILIARES_RECEITA)
             )
 
-            erros_total = await conn.fetchval(
+            if vinculos_invalidos > 0:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Foram identificados {vinculos_invalidos} "
+                        "vínculo(s) incompatível(is). "
+                        "Publicação bloqueada."
+                    )
+                )
+
+            total_staging = await conn.fetchval(
                 """
-                SELECT COUNT(*)
+                SELECT COALESCE(SUM(valor), 0)
                 FROM importacao_receita_staging
                 WHERE lote_id = $1
-                    AND status = 'ERRO'
                 """,
                 lote_id
             )
 
-            ambiguas_total = await conn.fetchval(
+            # =====================================================
+            # 7. SUBSTITUIR EXCLUSIVAMENTE A RECEITA DO PERÍODO
+            # =====================================================
+
+            await conn.execute(
                 """
-                SELECT COUNT(*)
-                FROM importacao_receita_staging
-                WHERE lote_id = $1
-                    AND status = 'AMBIGUO'
+                UPDATE realizado_programas
+                SET receita_real = NULL
+                WHERE ano = $1
+                  AND mes BETWEEN 1 AND $2
+                """,
+                ano,
+                ultimo_mes
+            )
+
+            await conn.execute(
+                """
+                INSERT INTO realizado_programas (
+                    cod_oferta,
+                    ano,
+                    mes,
+                    matriculas_real,
+                    ha_real,
+                    receita_real,
+                    despesa_real,
+                    cod_programa
+                )
+                SELECT
+                    s.cod_oferta_resolvido,
+                    s.ano,
+                    s.mes,
+                    0,
+                    0,
+                    SUM(s.valor),
+                    0,
+                    o.cod_programa
+                FROM importacao_receita_staging s
+                JOIN ofertas_programas o
+                    ON o.codigo = s.cod_oferta_resolvido
+                WHERE s.lote_id = $1
+                  AND s.status = 'RESOLVIDO'
+                GROUP BY
+                    s.cod_oferta_resolvido,
+                    s.ano,
+                    s.mes,
+                    o.cod_programa
+                ON CONFLICT (cod_oferta, ano, mes)
+                DO UPDATE SET
+                    receita_real = EXCLUDED.receita_real
                 """,
                 lote_id
             )
 
-            status_final = "PROCESSADO"
-            if (erros_total or 0) > 0 or (ambiguas_total or 0) > 0:
-                status_final = "PROCESSADO_COM_ERRO"
+            # =====================================================
+            # 8. RECONCILIAR OS VALORES PUBLICADOS
+            # =====================================================
+
+            reconciliacao = await conn.fetchrow(
+                """
+                WITH esperado AS (
+                    SELECT
+                        cod_oferta_resolvido AS cod_oferta,
+                        ano,
+                        mes,
+                        SUM(valor) AS receita
+                    FROM importacao_receita_staging
+                    WHERE lote_id = $1
+                      AND status = 'RESOLVIDO'
+                    GROUP BY
+                        cod_oferta_resolvido,
+                        ano,
+                        mes
+                ),
+                realizado AS (
+                    SELECT
+                        cod_oferta,
+                        ano,
+                        mes,
+                        SUM(receita_real) AS receita
+                    FROM realizado_programas
+                    WHERE ano = $2
+                      AND mes BETWEEN 1 AND $3
+                      AND receita_real IS NOT NULL
+                    GROUP BY
+                        cod_oferta,
+                        ano,
+                        mes
+                ),
+                divergencias AS (
+                    SELECT
+                        e.receita AS receita_esperada,
+                        r.receita AS receita_realizada
+                    FROM esperado e
+                    FULL OUTER JOIN realizado r
+                        ON e.cod_oferta = r.cod_oferta
+                       AND e.ano = r.ano
+                       AND e.mes = r.mes
+                    WHERE e.receita IS DISTINCT FROM r.receita
+                )
+                SELECT
+                    (
+                        SELECT COALESCE(SUM(receita), 0)
+                        FROM esperado
+                    ) AS total_esperado,
+                    (
+                        SELECT COALESCE(SUM(receita), 0)
+                        FROM realizado
+                    ) AS total_realizado,
+                    (
+                        SELECT COUNT(*)
+                        FROM divergencias
+                    ) AS total_divergencias
+                """,
+                lote_id,
+                ano,
+                ultimo_mes
+            )
+
+            total_esperado = reconciliacao["total_esperado"]
+            total_realizado = reconciliacao["total_realizado"]
+            total_divergencias = reconciliacao["total_divergencias"]
+
+            diferenca = total_realizado - total_esperado
+
+            if (
+                total_esperado != total_staging
+                or diferenca != 0
+                or total_divergencias > 0
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Falha na reconciliação da receita. "
+                        f"Total importado: {total_staging}. "
+                        f"Total esperado: {total_esperado}. "
+                        f"Total realizado: {total_realizado}. "
+                        f"Diferença: {diferenca}. "
+                        f"Divergências: {total_divergencias}. "
+                        "Publicação revertida."
+                    )
+                )
+
+            # =====================================================
+            # 9. FINALIZAR A PUBLICAÇÃO
+            # =====================================================
 
             await conn.execute(
                 """
                 UPDATE importacao_receita_lotes
-                SET status = $2,
-                    processadas = $3,
+                SET status = 'PROCESSADO',
+                    processadas = $2,
                     processado_em = NOW()
                 WHERE id = $1
                 """,
                 lote_id,
-                status_final,
-                processadas
+                totais["total"]
             )
 
             return {
@@ -2376,351 +4001,27 @@ async def processar_receita(request: Request, lote_id: int):
                 "linhas_avaliadas": 0,
                 "atualizadas": 0,
                 "ambiguas": 0,
-                "erros": 0
+                "erros": 0,
+                "publicado": True,
+                "status_lote": "PROCESSADO",
+                "ano_referencia": ano,
+                "primeiro_mes": 1,
+                "ultimo_mes": int(ultimo_mes),
+                "meses_importados": meses_importados,
+                "total_registros": int(totais["total"]),
+                "total_resolvidos": int(totais["resolvidos"]),
+                "reconciliacao": {
+                    "validada": True,
+                    "total_esperado": str(total_esperado),
+                    "total_realizado": str(total_realizado),
+                    "diferenca": str(diferenca),
+                    "divergencias": int(total_divergencias)
+                },
+                "mensagem": (
+                    "Receita publicada integralmente "
+                    "e reconciliada com sucesso."
+                )
             }
-
-        # NÍVEL 1: ano + cr + cod_uo + cod_modalidade + cod_programa
-        await conn.execute(
-            """
-            WITH candidatos AS (
-                SELECT
-                    s.id AS staging_id,
-                    o.codigo AS cod_oferta,
-                    COUNT(*) OVER (PARTITION BY s.id) AS qtd
-                FROM importacao_receita_staging s
-                JOIN ofertas_programas o
-                    ON o.ano = s.ano
-                    AND o.cr = s.cr
-                    AND COALESCE(o.cod_uo, 0) = COALESCE(s.cod_uo, 0)
-                    AND COALESCE(o.cod_modalidade, 0) = COALESCE(s.cod_modalidade, 0)
-                    AND COALESCE(o.cod_programa, 0) = COALESCE(s.cod_programa, 0)
-                    AND COALESCE(o.cod_formato, 0) = COALESCE(s.cod_formato, 0)
-                WHERE s.id = ANY($1::bigint[])
-                    AND s.status = 'PENDENTE'
-            )
-            UPDATE importacao_receita_staging s
-            SET cod_oferta_resolvido = c.cod_oferta,
-                status = 'RESOLVIDO',
-                erro = NULL
-            FROM candidatos c
-            WHERE s.id = c.staging_id
-                AND c.qtd = 1
-            """,
-            ids
-        )
-
-        await conn.execute(
-            """
-            WITH candidatos AS (
-                SELECT
-                    s.id AS staging_id,
-                    COUNT(*) AS qtd
-                FROM importacao_receita_staging s
-                JOIN ofertas_programas o
-                    ON o.ano = s.ano
-                    AND o.cr = s.cr
-                    AND COALESCE(o.cod_uo, 0) = COALESCE(s.cod_uo, 0)
-                    AND COALESCE(o.cod_modalidade, 0) = COALESCE(s.cod_modalidade, 0)
-                    AND COALESCE(o.cod_programa, 0) = COALESCE(s.cod_programa, 0)
-                    AND COALESCE(o.cod_formato, 0) = COALESCE(s.cod_formato, 0)
-                WHERE s.id = ANY($1::bigint[])
-                    AND s.status = 'PENDENTE'
-                GROUP BY s.id
-            )
-            UPDATE importacao_receita_staging s
-            SET status = 'AMBIGUO',
-                erro = 'Mais de uma oferta encontrada para a combinação exata informada.'
-            FROM candidatos c
-            WHERE s.id = c.staging_id
-                AND c.qtd > 1
-                AND s.status = 'PENDENTE'
-            """,
-            ids
-        )
-
-        # =========================================================
-        # NÍVEL 2: REUTILIZA OFERTA REALIZADO_SEM_PLANEJAMENTO
-        # Resolve por ano + CR + UO quando existir exatamente uma
-        # oferta auxiliar já cadastrada.
-        # =========================================================
-        await conn.execute(
-            """
-            WITH candidatos AS (
-                SELECT
-                    s.id AS staging_id,
-                    o.codigo AS cod_oferta,
-                    COUNT(*) OVER (PARTITION BY s.id) AS qtd
-                FROM importacao_receita_staging s
-                JOIN ofertas_programas o
-                    ON o.ano = s.ano
-                    AND o.cr = s.cr
-                    AND COALESCE(o.cod_uo, 0) = COALESCE(s.cod_uo, 0)
-                    AND o.origem = 'REALIZADO_SEM_PLANEJAMENTO'
-                WHERE s.id = ANY($1::bigint[])
-                AND s.status = 'PENDENTE'
-            )
-            UPDATE importacao_receita_staging s
-            SET
-                cod_oferta_resolvido = c.cod_oferta,
-                status = 'RESOLVIDO',
-                erro = NULL
-            FROM candidatos c
-            WHERE s.id = c.staging_id
-            AND c.qtd = 1
-            AND s.status = 'PENDENTE'
-            """,
-            ids
-        )
-
-        # =========================================================
-        # NÍVEL 2B: AMBIGUIDADE EM OFERTA REALIZADA SEM PLANEJAMENTO
-        # Se houver mais de uma oferta para ano + CR + UO,
-        # não escolhe arbitrariamente e não cria nova oferta.
-        # =========================================================
-        await conn.execute(
-            """
-            WITH candidatos AS (
-                SELECT
-                    s.id AS staging_id,
-                    COUNT(*) AS qtd
-                FROM importacao_receita_staging s
-                JOIN ofertas_programas o
-                    ON o.ano = s.ano
-                    AND o.cr = s.cr
-                    AND COALESCE(o.cod_uo, 0) = COALESCE(s.cod_uo, 0)
-                    AND o.origem = 'REALIZADO_SEM_PLANEJAMENTO'
-                WHERE s.id = ANY($1::bigint[])
-                AND s.status = 'PENDENTE'
-                GROUP BY s.id
-            )
-            UPDATE importacao_receita_staging s
-            SET
-                status = 'AMBIGUO',
-                erro = 'Mais de uma oferta REALIZADO_SEM_PLANEJAMENTO encontrada para ano, CR e UO.'
-            FROM candidatos c
-            WHERE s.id = c.staging_id
-            AND c.qtd > 1
-            AND s.status = 'PENDENTE'
-            """,
-            ids
-        )
-
-        await conn.execute(
-            """
-            INSERT INTO ofertas_programas (
-                cod_uo,
-                cr,
-                cod_programa,
-                cod_modalidade,
-                cod_financiamento,
-                qtd_matriculas,
-                qtd_hora_aluno,
-                valor_receita,
-                valor_despesa,
-                ano,
-                cod_formato,
-                origem
-            )
-            SELECT DISTINCT
-                s.cod_uo,
-                s.cr,
-                s.cod_programa,
-                s.cod_modalidade,
-                NULL::integer AS cod_financiamento,
-                0 AS qtd_matriculas,
-                0 AS qtd_hora_aluno,
-                0 AS valor_receita,
-                0 AS valor_despesa,
-                s.ano,
-                s.cod_formato,
-                'REALIZADO_SEM_PLANEJAMENTO' AS origem
-            FROM importacao_receita_staging s
-            WHERE s.id = ANY($1::bigint[])
-            AND s.status = 'PENDENTE'
-            AND s.cr IS NOT NULL
-            AND s.cod_uo IS NOT NULL
-            AND s.cod_programa IS NOT NULL
-            AND s.cod_modalidade IS NOT NULL
-            AND s.cod_formato IS NOT NULL
-            AND NOT EXISTS (
-                SELECT 1
-                FROM ofertas_programas o
-                WHERE o.ano = s.ano
-                    AND o.cr = s.cr
-                    AND COALESCE(o.cod_uo, 0) = COALESCE(s.cod_uo, 0)
-                    AND COALESCE(o.cod_modalidade, 0) = COALESCE(s.cod_modalidade, 0)
-                    AND COALESCE(o.cod_programa, 0) = COALESCE(s.cod_programa, 0)
-                    AND COALESCE(o.cod_formato, 0) = COALESCE(s.cod_formato, 0)
-            )
-            """,
-            ids
-        )
-
-        # =========================================================
-        # CRs AUXILIARES DE RECEITA
-        # Cria oferta por ano + CR + UO quando ainda não existir.
-        # Não exige modalidade, programa ou formato.
-        # =========================================================
-        await conn.execute(
-            """
-            INSERT INTO ofertas_programas (
-                cod_uo,
-                cr,
-                cod_programa,
-                cod_modalidade,
-                cod_financiamento,
-                qtd_matriculas,
-                qtd_hora_aluno,
-                valor_receita,
-                valor_despesa,
-                ano,
-                cod_formato,
-                origem
-            )
-            SELECT DISTINCT
-                s.cod_uo,
-                s.cr,
-                NULL::integer AS cod_programa,
-                NULL::integer AS cod_modalidade,
-                NULL::integer AS cod_financiamento,
-                0,
-                0,
-                0,
-                0,
-                s.ano,
-                NULL::integer AS cod_formato,
-                'REALIZADO_SEM_PLANEJAMENTO'
-            FROM importacao_receita_staging s
-            WHERE s.id = ANY($1::bigint[])
-            AND s.status = 'PENDENTE'
-            AND s.cr IN (
-                '30295010101002',
-                '30295010101003',
-                '30295010101005',
-                '30295010301001',
-                '30295010301002'
-            )
-            AND s.cod_uo IS NOT NULL
-            AND NOT EXISTS (
-                SELECT 1
-                FROM ofertas_programas o
-                WHERE o.ano = s.ano
-                    AND o.cr = s.cr
-                    AND o.cod_uo = s.cod_uo
-            )
-            """,
-            ids
-        )
-
-        await conn.execute(
-            """
-            UPDATE importacao_receita_staging s
-            SET
-                cod_oferta_resolvido = o.codigo,
-                status = 'RESOLVIDO',
-                erro = NULL
-            FROM ofertas_programas o
-            WHERE s.id = ANY($1::bigint[])
-              AND s.status = 'PENDENTE'
-              AND o.ano = s.ano
-              AND o.cr = s.cr
-              AND COALESCE(o.cod_uo,0)=COALESCE(s.cod_uo,0)
-              AND COALESCE(o.cod_modalidade,0)=COALESCE(s.cod_modalidade,0)
-              AND COALESCE(o.cod_programa,0)=COALESCE(s.cod_programa,0)
-              AND COALESCE(o.cod_formato,0)=COALESCE(s.cod_formato,0)
-            """,
-            ids
-        )
-
-        # ERRO: ainda pendente e sem match
-        await conn.execute(
-            """
-            UPDATE importacao_receita_staging
-            SET status = 'ERRO',
-                erro = 'Oferta não encontrada para ano, CR, UO, programa, modalidade e formato.'
-            WHERE id = ANY($1::bigint[])
-                AND status = 'PENDENTE'
-            """,
-            ids
-        )
-
-        # CONSOLIDA O BATCH ATUAL POR OFERTA EXATA
-        await conn.execute(
-            """
-            INSERT INTO realizado_programas (
-                cod_oferta,
-                ano,
-                mes,
-                matriculas_real,
-                ha_real,
-                receita_real,
-                despesa_real,
-                cod_programa
-            )
-            SELECT
-                cod_oferta_resolvido AS cod_oferta,
-                ano,
-                mes,
-                0,
-                0,
-                SUM(valor) AS receita_total,
-                0,
-                MAX(cod_programa) AS cod_programa
-            FROM importacao_receita_staging
-            WHERE id = ANY($1::bigint[])
-            AND status = 'RESOLVIDO'
-            AND cod_oferta_resolvido IS NOT NULL
-            GROUP BY cod_oferta_resolvido, ano, mes
-            ON CONFLICT (cod_oferta, ano, mes)
-            DO UPDATE SET
-                receita_real = COALESCE(realizado_programas.receita_real, 0) + COALESCE(EXCLUDED.receita_real, 0),
-                cod_programa = COALESCE(realizado_programas.cod_programa, EXCLUDED.cod_programa)
-            """,
-            ids
-        )
-
-        resumo = await conn.fetchrow(
-            """
-            SELECT
-                COUNT(*) FILTER (WHERE status = 'RESOLVIDO') AS resolvidos,
-                COUNT(*) FILTER (WHERE status = 'AMBIGUO') AS ambiguos,
-                COUNT(*) FILTER (WHERE status = 'ERRO') AS erros
-            FROM importacao_receita_staging
-            WHERE id = ANY($1::bigint[])
-            """,
-            ids
-        )
-
-        processadas = await conn.fetchval(
-            """
-            SELECT COUNT(*)
-            FROM importacao_receita_staging
-            WHERE lote_id = $1
-                AND status IN ('RESOLVIDO', 'AMBIGUO', 'ERRO')
-            """,
-            lote_id
-        )
-
-        await conn.execute(
-            """
-            UPDATE importacao_receita_lotes
-            SET status = 'PROCESSANDO',
-                processadas = $2,
-                processado_em = NULL
-            WHERE id = $1
-            """,
-            lote_id,
-            processadas
-        )
-
-        return {
-            "ok": True,
-            "lote_id": lote_id,
-            "linhas_avaliadas": len(ids),
-            "atualizadas": int(resumo["resolvidos"] or 0),
-            "ambiguas": int(resumo["ambiguos"] or 0),
-            "erros": int(resumo["erros"] or 0),
-        }
     
 @router.post("/importacoes/hora-aluno-previsao")
 async def importar_hora_aluno_previsao(
@@ -3128,22 +4429,39 @@ async def importar_hora_aluno_previsao(
     }
     
 @router.post("/importacoes/hora-aluno")
-async def importar_hora_aluno(request: Request, arquivo: UploadFile = File(...), ano_referencia: int = 2026):
+async def importar_hora_aluno(
+    request: Request,
+    arquivo: UploadFile = File(...),
+    ano_referencia: int = 2026
+):
     if not arquivo.filename:
-        raise HTTPException(status_code=400, detail="Arquivo não informado.")
+        raise HTTPException(
+            status_code=400,
+            detail="Arquivo não informado."
+        )
 
     nome = arquivo.filename.lower()
+
     if not (nome.endswith(".xlsx") or nome.endswith(".xls")):
-        raise HTTPException(status_code=400, detail="Envie um arquivo Excel .xlsx ou .xls.")
+        raise HTTPException(
+            status_code=400,
+            detail="Envie um arquivo Excel .xlsx ou .xls."
+        )
 
     conteudo = await arquivo.read()
 
     try:
         df = pd.read_excel(io.BytesIO(conteudo))
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Erro ao ler Excel: {e}")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Erro ao ler Excel: {e}"
+        )
 
-    df.columns = [str(c).replace("\xa0", " ").strip().lower() for c in df.columns]
+    df.columns = [
+        str(c).replace("\xa0", " ").strip().lower()
+        for c in df.columns
+    ]
 
     colunas_obrigatorias = [
         "cod_regiao",
@@ -3163,154 +4481,291 @@ async def importar_hora_aluno(request: Request, arquivo: UploadFile = File(...),
         "programa",
     ]
 
-    faltantes = [c for c in colunas_obrigatorias if c not in df.columns]
+    faltantes = [
+        c for c in colunas_obrigatorias
+        if c not in df.columns
+    ]
+
     if faltantes:
         raise HTTPException(
             status_code=400,
-            detail=f"Colunas obrigatórias ausentes no Excel: {', '.join(faltantes)}"
+            detail=(
+                "Colunas obrigatórias ausentes no Excel: "
+                f"{', '.join(faltantes)}"
+            )
         )
 
     pool = request.app.state.pool
 
     async with pool.acquire() as conn:
         async with conn.transaction():
+
             lote = await conn.fetchrow(
                 """
                 INSERT INTO importacao_ha_lotes (
-                    nome_arquivo, ano_referencia, status,
-                    linhas_importadas, validas, invalidas, processadas
+                    nome_arquivo,
+                    ano_referencia,
+                    status,
+                    linhas_importadas,
+                    validas,
+                    invalidas,
+                    processadas
                 )
                 VALUES ($1, $2, 'IMPORTADO', 0, 0, 0, 0)
                 RETURNING id
                 """,
                 arquivo.filename,
-                ano_referencia,
+                ano_referencia
             )
+
             lote_id = lote["id"]
 
-            cr_formato_map = {
-                row["cr"]: row["cod_formato"]
-                for row in await conn.fetch("""
-                    SELECT cr, cod_formato
-                    FROM cr_planejamento
-                """)
-            }
+            # Carregar o cadastro completo dos CRs.
+            cr_cadastro_map = {}
+
+            cr_cadastrados = await conn.fetch(
+                """
+                SELECT
+                    cr,
+                    cod_programa,
+                    cod_modalidade,
+                    cod_formato,
+                    cod_financiamento
+                FROM cr_planejamento
+                """
+            )
+
+            for cadastro in cr_cadastrados:
+                chave = str(cadastro["cr"]).strip()
+
+                cr_cadastro_map.setdefault(
+                    chave, []
+                ).append(cadastro)
 
             registros = []
             total_validas = 0
             total_invalidas = 0
 
             for idx, row in df.iterrows():
+
                 linha_numero = idx + 2
 
                 cod_regiao_raw = row.get("cod_regiao")
                 regiao = norm_text(row.get("regiao"))
+
                 cod_subregiao_raw = row.get("cod_subregiao")
                 subregiao = norm_text(row.get("subregiao"))
+
                 cod_uo_raw = row.get("cod_uo")
                 uo = norm_text(row.get("uo"))
+
                 cr = norm_cr(row.get("cr"))
                 descricao_cr = norm_text(row.get("descricao_cr"))
+
                 valor_raw = row.get("valor")
                 mes_raw = row.get("mes")
                 ano_raw = row.get("ano")
+
                 cod_modalidade_raw = row.get("cod_modalidade")
                 modalidade = norm_text(row.get("modalidade"))
+
                 cod_programa_raw = row.get("cod_programa")
                 programa = norm_text(row.get("programa"))
 
-                linha_vazia = (
-                    not cr
-                    and not descricao_cr
-                    and pd.isna(valor_raw)
-                    and pd.isna(mes_raw)
-                    and pd.isna(ano_raw)
-                    and pd.isna(cod_uo_raw)
-                    and pd.isna(cod_modalidade_raw)
-                    and pd.isna(cod_programa_raw)
-                    and not programa
-                )
-                if linha_vazia:
+                # Ignorar linhas sem valor de hora-aluno.
+                if (
+                    pd.isna(valor_raw)
+                    or str(valor_raw).strip() == ""
+                ):
                     continue
 
                 erros = []
 
-                cod_regiao = None
                 valor = None
-                mes = None
-                ano = None
-                cod_subregiao = None
-                cod_uo = None
-                cod_modalidade = None
-                cod_programa = None
                 cod_formato = None
 
-                if not cr:
-                    erros.append("CR não informado")
-                
-                if cr:
-                    cr_chave = str(cr).strip()
-                    cod_formato = cr_formato_map.get(cr_chave)
+                # Validar o valor de hora-aluno.
+                try:
+                    s_valor = (
+                        str(valor_raw)
+                        .strip()
+                        .replace("\xa0", "")
+                    )
 
-                    if cod_formato is None:
-                        erros.append(
-                            "CR não cadastrado em cr_planejamento ou sem cod_formato"
+                    if "," in s_valor and "." in s_valor:
+                        s_valor = (
+                            s_valor
+                            .replace(".", "")
+                            .replace(",", ".")
                         )
 
-                try:
-                    if pd.isna(valor_raw) or valor_raw in ("", None):
-                        continue
+                    elif "," in s_valor:
+                        s_valor = s_valor.replace(",", ".")
+
+                    valor_decimal = Decimal(s_valor)
+
+                    if not valor_decimal.is_finite():
+                        erros.append(
+                            "Valor de hora-aluno não finito"
+                        )
                     else:
-                        if isinstance(valor_raw, (int, float)):
-                            valor = Decimal(str(valor_raw))
-                        else:
-                            s_valor = str(valor_raw).strip().replace("\xa0", "")
-                            if "," in s_valor and "." in s_valor:
-                                s_valor = s_valor.replace(".", "").replace(",", ".")
-                            elif "," in s_valor:
-                                s_valor = s_valor.replace(",", ".")
-                            valor = Decimal(s_valor)
-                except Exception:
-                    erros.append("Valor inválido")
+                        valor = valor_decimal
 
-                try:
-                    mes = norm_int(mes_raw)
-                    if mes is None or mes < 1 or mes > 12:
-                        erros.append("Mês inválido")
                 except Exception:
-                    erros.append("Mês inválido")
+                    erros.append(
+                        "Valor de hora-aluno inválido"
+                    )
 
-                try:
-                    ano = norm_int(ano_raw) if not pd.isna(ano_raw) else ano_referencia
-                    if ano is None:
-                        ano = ano_referencia
-                except Exception:
-                    erros.append("Ano inválido")
+                # Validação estrita dos códigos numéricos.
+                def validar_inteiro(
+                    raw,
+                    campo,
+                    obrigatorio=True
+                ):
+                    if (
+                        pd.isna(raw)
+                        or str(raw).strip() == ""
+                    ):
+                        if obrigatorio:
+                            erros.append(
+                                f"{campo} não informado"
+                            )
+                        return None
 
-                try:
-                    cod_regiao = norm_int(cod_regiao_raw) if not pd.isna(cod_regiao_raw) else None
-                except Exception:
-                    erros.append("cod_regiao inválido")
+                    try:
+                        numero = Decimal(
+                            str(raw)
+                            .strip()
+                            .replace("\xa0", "")
+                            .replace(",", ".")
+                        )
 
-                try:
-                    cod_subregiao = norm_int(cod_subregiao_raw) if not pd.isna(cod_subregiao_raw) else None
-                except Exception:
-                    erros.append("cod_subregiao inválido")
+                        if not numero.is_finite():
+                            erros.append(
+                                f"{campo} inválido"
+                            )
+                            return None
 
-                try:
-                    cod_uo = norm_int(cod_uo_raw) if not pd.isna(cod_uo_raw) else None
-                except Exception:
-                    erros.append("cod_uo inválido")
+                        if numero != numero.to_integral_value():
+                            erros.append(
+                                f"{campo} fracionário"
+                            )
+                            return None
 
-                try:
-                    cod_modalidade = norm_int(cod_modalidade_raw) if not pd.isna(cod_modalidade_raw) else None
-                except Exception:
-                    erros.append("cod_modalidade inválido")
+                        return int(numero)
 
-                try:
-                    cod_programa = norm_int(cod_programa_raw) if not pd.isna(cod_programa_raw) else None
-                except Exception:
-                    erros.append("cod_programa inválido")
+                    except Exception:
+                        erros.append(
+                            f"{campo} inválido"
+                        )
+                        return None
+
+                mes = validar_inteiro(
+                    mes_raw,
+                    "Mês"
+                )
+
+                if mes is not None and not 1 <= mes <= 12:
+                    erros.append(
+                        "Mês fora do intervalo de 1 a 12"
+                    )
+
+                ano = validar_inteiro(
+                    ano_raw,
+                    "Ano"
+                )
+
+                if (
+                    ano is not None
+                    and ano != ano_referencia
+                ):
+                    erros.append(
+                        f"Ano {ano} diferente do ano de "
+                        f"referência {ano_referencia}"
+                    )
+
+                cod_regiao = validar_inteiro(
+                    cod_regiao_raw,
+                    "cod_regiao",
+                    obrigatorio=False
+                )
+
+                cod_subregiao = validar_inteiro(
+                    cod_subregiao_raw,
+                    "cod_subregiao",
+                    obrigatorio=False
+                )
+
+                cod_uo = validar_inteiro(
+                    cod_uo_raw,
+                    "cod_uo"
+                )
+
+                cod_modalidade = validar_inteiro(
+                    cod_modalidade_raw,
+                    "cod_modalidade"
+                )
+
+                cod_programa = validar_inteiro(
+                    cod_programa_raw,
+                    "cod_programa"
+                )
+
+                # Validar a compatibilidade cadastral do CR.
+                if not cr:
+                    erros.append(
+                        "CR não informado"
+                    )
+
+                elif cr not in cr_cadastro_map:
+                    erros.append(
+                        f"CR {cr} não cadastrado "
+                        "em cr_planejamento"
+                    )
+
+                elif (
+                    cod_programa is not None
+                    and cod_modalidade is not None
+                ):
+                    cadastros_compativeis = [
+                        cadastro
+                        for cadastro in cr_cadastro_map[cr]
+                        if (
+                            cadastro["cod_programa"]
+                            == cod_programa
+                            and cadastro["cod_modalidade"]
+                            == cod_modalidade
+                        )
+                    ]
+
+                    if not cadastros_compativeis:
+                        erros.append(
+                            f"CR {cr} incompatível com "
+                            f"o programa {cod_programa} "
+                            f"e a modalidade {cod_modalidade}"
+                        )
+
+                    elif len(cadastros_compativeis) > 1:
+                        erros.append(
+                            f"CR {cr} com cadastro ambíguo "
+                            "em cr_planejamento"
+                        )
+
+                    else:
+                        cadastro = cadastros_compativeis[0]
+
+                        cod_formato = cadastro["cod_formato"]
+
+                        if cod_formato is None:
+                            erros.append(
+                                f"CR {cr} sem formato cadastrado"
+                            )
+
+                        if cadastro["cod_financiamento"] is None:
+                            erros.append(
+                                f"CR {cr} sem financiamento "
+                                "cadastrado"
+                            )
 
                 status = "PENDENTE" if not erros else "ERRO"
 
@@ -3320,28 +4775,28 @@ async def importar_hora_aluno(request: Request, arquivo: UploadFile = File(...),
                     total_invalidas += 1
 
                 registros.append((
-                lote_id,
-                linha_numero,
-                cod_regiao,
-                regiao,
-                cod_subregiao,
-                subregiao,
-                cr,
-                descricao_cr,
-                valor,
-                mes,
-                ano,
-                cod_uo,
-                uo,
-                cod_modalidade,
-                modalidade,
-                cod_programa,
-                cod_formato,
-                programa,
-                None,  # cod_oferta_resolvido
-                status,
-                "; ".join(erros) if erros else None,
-            ))
+                    lote_id,
+                    linha_numero,
+                    cod_regiao,
+                    regiao,
+                    cod_subregiao,
+                    subregiao,
+                    cr,
+                    descricao_cr,
+                    valor,
+                    mes,
+                    ano,
+                    cod_uo,
+                    uo,
+                    cod_modalidade,
+                    modalidade,
+                    cod_programa,
+                    cod_formato,
+                    programa,
+                    None,
+                    status,
+                    "; ".join(erros) if erros else None
+                ))
 
             if registros:
                 await conn.executemany(
@@ -3371,7 +4826,8 @@ async def importar_hora_aluno(request: Request, arquivo: UploadFile = File(...),
                     )
                     VALUES (
                         $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,
-                        $11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21
+                        $11,$12,$13,$14,$15,$16,$17,$18,
+                        $19,$20,$21
                     )
                     """,
                     registros
@@ -3380,7 +4836,8 @@ async def importar_hora_aluno(request: Request, arquivo: UploadFile = File(...),
             await conn.execute(
                 """
                 UPDATE importacao_ha_lotes
-                SET linhas_importadas = $2,
+                SET
+                    linhas_importadas = $2,
                     validas = $3,
                     invalidas = $4
                 WHERE id = $1
@@ -3400,288 +4857,551 @@ async def importar_hora_aluno(request: Request, arquivo: UploadFile = File(...),
         "invalidas": total_invalidas,
     }
 
-@router.post("/importacoes/hora-aluno/processar/{lote_id}")
+@router.post('/importacoes/hora-aluno/processar/{lote_id}')
 async def processar_hora_aluno(request: Request, lote_id: int):
     pool = request.app.state.pool
     batch_size = 200
 
     async with pool.acquire() as conn:
-        lote = await conn.fetchrow(
-            """
-            SELECT *
-            FROM importacao_ha_lotes
-            WHERE id = $1
-            """,
-            lote_id
-        )
+        # Transação por rodada. O lock do lote impede duas chamadas simultâneas
+        # de processarem a mesma rodada. O lock por ano serializa a criação
+        # de ofertas por esta rotina (não substitui uma constraint no banco).
+        async with conn.transaction():
+            lote = await conn.fetchrow('''
+                SELECT * FROM importacao_ha_lotes
+                WHERE id = $1 FOR UPDATE
+            ''', lote_id)
+            if lote is None:
+                raise HTTPException(status_code=404, detail='Lote não encontrado.')
 
-        if not lote:
-            raise HTTPException(status_code=404, detail="Lote não encontrado.")
+            # Impedir o reprocessamento de lotes encerrados.
+            if lote['status'] in (
+                'PROCESSADO',
+                'PROCESSADO_COM_ERRO'
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        'Lote já encerrado. '
+                        'Reprocessamento bloqueado. '
+                        'Realize uma nova importação, se necessário.'
+                    )
+                )
 
-        await conn.execute(
-            """
-            UPDATE importacao_ha_lotes
-            SET status = 'PROCESSANDO',
-                processado_em = NULL
-            WHERE id = $1
-            """,
-            lote_id
-        )
+            if lote['status'] not in (
+                'IMPORTADO',
+                'PROCESSANDO'
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Status de lote não permitido: "
+                        f"{lote['status']}"
+                    )
+                )
 
-        ids_rows = await conn.fetch(
-            """
-            SELECT id
-            FROM importacao_ha_staging
-            WHERE lote_id = $1
-                AND status = 'PENDENTE'
-            ORDER BY id
-            LIMIT $2
-            """,
-            lote_id,
-            batch_size
-        )
+            ano = lote['ano_referencia']
 
-        ids = [r["id"] for r in ids_rows]
-
-        # =========================================================
-        # SNAPSHOT DE HORA-ALUNO
-        # No início do processamento do lote, limpa o realizado
-        # de HA dos anos presentes no lote para reconstruí-lo
-        # exclusivamente com o snapshot atual.
-        #
-        # Executa somente antes do primeiro batch.
-        # Não altera matrículas, receita ou despesa.
-        # =========================================================
-        ja_processadas = await conn.fetchval(
-            """
-            SELECT COUNT(*)
-            FROM importacao_ha_staging
-            WHERE lote_id = $1
-            AND status IN ('RESOLVIDO', 'AMBIGUO', 'ERRO')
-            """,
-            lote_id
-        )
-
-        if (ja_processadas or 0) == 0:
+            # Serializar o processamento por ano de referência.
             await conn.execute(
-                """
-                UPDATE realizado_programas rp
+                'SELECT pg_advisory_xact_lock($1::bigint)',
+                9100000000 + int(ano)
+            )
+
+            # Verificar lotes posteriores após adquirir o lock.
+            posterior = await conn.fetchval('''
+                SELECT COUNT(*)
+                FROM importacao_ha_lotes
+                WHERE ano_referencia = $1
+                    AND id > $2
+                    AND status = 'PROCESSADO'
+            ''', ano, lote_id)
+
+            if posterior:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        'Existe lote posterior publicado '
+                        'para o mesmo ano. '
+                        'Reprocessamento bloqueado.'
+                    )
+                )
+
+            # Um lote não pode misturar anos; o snapshot é anual.
+            anos_incorretos = await conn.fetchval('''
+                SELECT COUNT(*) FROM importacao_ha_staging
+                WHERE lote_id = $1 AND ano IS DISTINCT FROM $2
+            ''', lote_id, ano)
+            if anos_incorretos:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f'Lote contém {anos_incorretos} registro(s) com ano diferente de {ano}. Corrija antes de processar.'
+                )
+            
+            # Validar a integridade do lote antes de processar.
+            validacao_previa = await conn.fetchrow('''
+                SELECT
+                    COUNT(*) AS total,
+                    COUNT(*) FILTER (
+                        WHERE status = 'ERRO'
+                    ) AS erros,
+                    COUNT(*) FILTER (
+                        WHERE status = 'AMBIGUO'
+                    ) AS ambiguos,
+                    COUNT(*) FILTER (
+                        WHERE status = 'RESOLVIDO'
+                    ) AS resolvidos,
+                    COUNT(*) FILTER (
+                        WHERE status = 'PENDENTE'
+                    ) AS pendentes
+                FROM importacao_ha_staging
+                WHERE lote_id = $1
+            ''', lote_id)
+
+            if (
+                validacao_previa['erros'] > 0
+                or validacao_previa['ambiguos'] > 0
+            ):
+                await conn.execute('''
+                    UPDATE importacao_ha_lotes
+                    SET status = 'PROCESSADO_COM_ERRO',
+                        processadas = $2,
+                        processado_em = NOW()
+                    WHERE id = $1
+                ''',
+                    lote_id,
+                    validacao_previa['resolvidos']
+                    + validacao_previa['erros']
+                    + validacao_previa['ambiguos']
+                )
+
+                return {
+                    'ok': True,
+                    'lote_id': lote_id,
+                    'linhas_avaliadas': 0,
+                    'atualizadas': 0,
+                    'ambiguas': int(
+                        validacao_previa['ambiguos']
+                    ),
+                    'erros': int(
+                        validacao_previa['erros']
+                    ),
+                    'publicado': False,
+                    'status_lote': 'PROCESSADO_COM_ERRO',
+                    'total_registros': int(
+                        validacao_previa['total']
+                    ),
+                    'total_resolvidos': int(
+                        validacao_previa['resolvidos']
+                    ),
+                    'total_pendentes': int(
+                        validacao_previa['pendentes']
+                    ),
+                    'mensagem': (
+                        'Processamento interrompido: '
+                        'o lote contém registros inválidos '
+                        'ou ambíguos. Corrija as inconsistências '
+                        'e importe um novo arquivo. '
+                        'Nenhum valor de hora-aluno deste '
+                        'lote foi publicado.'
+                    )
+                }
+
+            ids_rows = await conn.fetch('''
+                SELECT id, cr, ano, mes, cod_uo, cod_programa,
+                       cod_modalidade, cod_formato
+                FROM importacao_ha_staging
+                WHERE lote_id = $1 AND status = 'PENDENTE'
+                ORDER BY id LIMIT $2
+            ''', lote_id, batch_size)
+
+            if ids_rows:
+                await conn.execute('''
+                    UPDATE importacao_ha_lotes
+                    SET status = 'PROCESSANDO', processado_em = NULL
+                    WHERE id = $1
+                ''', lote_id)
+
+                for s in ids_rows:
+                    sid = s['id']
+                    if (not s['cr'] or s['ano'] is None or
+                        s['mes'] is None or not 1 <= s['mes'] <= 12 or
+                        s['cod_uo'] is None or s['cod_programa'] is None or
+                        s['cod_modalidade'] is None):
+                        await conn.execute('''
+                            UPDATE importacao_ha_staging
+                            SET status='ERRO', cod_oferta_resolvido=NULL,
+                                erro='Campos obrigatórios ausentes ou mês inválido para conciliação.'
+                            WHERE id=$1
+                        ''', sid)
+                        continue
+
+                    # Igualdade exata, incluindo NULL no formato.
+                    candidatas = await conn.fetch('''
+                        SELECT codigo FROM ofertas_programas
+                        WHERE ano=$1 AND cr=$2
+                          AND cod_uo IS NOT DISTINCT FROM $3
+                          AND cod_programa IS NOT DISTINCT FROM $4
+                          AND cod_modalidade IS NOT DISTINCT FROM $5
+                          AND cod_formato IS NOT DISTINCT FROM $6
+                        ORDER BY codigo LIMIT 2
+                    ''', s['ano'], s['cr'], s['cod_uo'],
+                         s['cod_programa'], s['cod_modalidade'], s['cod_formato'])
+
+                    if len(candidatas) > 1:
+                        await conn.execute('''
+                            UPDATE importacao_ha_staging
+                            SET status='AMBIGUO', cod_oferta_resolvido=NULL,
+                                erro='Mais de uma oferta com os mesmos identificadores.'
+                            WHERE id=$1
+                        ''', sid)
+                        continue
+
+                    if len(candidatas) == 1:
+                        codigo = candidatas[0]['codigo']
+                    else:
+                        # Sem formato informado, não inventar formato nem
+                        # criar uma oferta paralela quando já houver oferta
+                        # com os mesmos identificadores básicos.
+                        if s['cod_formato'] is None:
+                            semelhantes = await conn.fetchval('''
+                                SELECT COUNT(*) FROM ofertas_programas
+                                WHERE ano=$1 AND cr=$2
+                                  AND cod_uo IS NOT DISTINCT FROM $3
+                                  AND cod_programa IS NOT DISTINCT FROM $4
+                                  AND cod_modalidade IS NOT DISTINCT FROM $5
+                            ''', s['ano'], s['cr'], s['cod_uo'],
+                                 s['cod_programa'], s['cod_modalidade'])
+                            if semelhantes:
+                                await conn.execute('''
+                                    UPDATE importacao_ha_staging
+                                    SET status='AMBIGUO', cod_oferta_resolvido=NULL,
+                                        erro='Formato não identificado; existem ofertas semelhantes com formato definido.'
+                                    WHERE id=$1
+                                ''', sid)
+                                continue
+
+                        # Buscar o financiamento no cadastro oficial do CR.
+                        cadastros = await conn.fetch('''
+                            SELECT cod_financiamento
+                            FROM cr_planejamento
+                            WHERE cr = $1
+                                AND cod_programa = $2
+                                AND cod_modalidade = $3
+                                AND cod_formato = $4
+                            LIMIT 2
+                        ''',
+                            s['cr'],
+                            s['cod_programa'],
+                            s['cod_modalidade'],
+                            s['cod_formato']
+                        )
+
+                        if (
+                            len(cadastros) != 1
+                            or cadastros[0]['cod_financiamento'] is None
+                        ):
+                            await conn.execute('''
+                                UPDATE importacao_ha_staging
+                                SET status = 'ERRO',
+                                    cod_oferta_resolvido = NULL,
+                                    erro = $2
+                                WHERE id = $1
+                            ''',
+                                sid,
+                                'Cadastro do CR inexistente, ambíguo '
+                                'ou sem financiamento definido.'
+                            )
+                            continue
+
+                        cod_financiamento = (
+                            cadastros[0]['cod_financiamento']
+                        )
+
+                        codigo = await conn.fetchval('''
+                            INSERT INTO ofertas_programas (
+                                cod_uo,
+                                cr,
+                                cod_programa,
+                                cod_modalidade,
+                                cod_financiamento,
+                                qtd_matriculas,
+                                qtd_hora_aluno,
+                                valor_receita,
+                                valor_despesa,
+                                ano,
+                                cod_formato,
+                                origem
+                            )
+                            VALUES (
+                                $1, $2, $3, $4, $7,
+                                0, 0, 0, 0, $5, $6,
+                                'REALIZADO_SEM_PLANEJAMENTO'
+                            )
+                            RETURNING codigo
+                        ''',
+                            s['cod_uo'],
+                            s['cr'],
+                            s['cod_programa'],
+                            s['cod_modalidade'],
+                            s['ano'],
+                            s['cod_formato'],
+                            cod_financiamento
+                        )
+
+                    await conn.execute('''
+                        UPDATE importacao_ha_staging
+                        SET status='RESOLVIDO', cod_oferta_resolvido=$2, erro=NULL
+                        WHERE id=$1
+                    ''', sid, codigo)
+
+                ids = [r['id'] for r in ids_rows]
+                resumo = await conn.fetchrow('''
+                    SELECT COUNT(*) FILTER (WHERE status='RESOLVIDO') AS resolvidos,
+                           COUNT(*) FILTER (WHERE status='AMBIGUO') AS ambiguos,
+                           COUNT(*) FILTER (WHERE status='ERRO') AS erros
+                    FROM importacao_ha_staging
+                    WHERE id=ANY($1::bigint[])
+                ''', ids)
+                processadas = await conn.fetchval('''
+                    SELECT COUNT(*) FROM importacao_ha_staging
+                    WHERE lote_id=$1 AND status IN ('RESOLVIDO','AMBIGUO','ERRO')
+                ''', lote_id)
+                await conn.execute('''
+                    UPDATE importacao_ha_lotes
+                    SET processadas=$2 WHERE id=$1
+                ''', lote_id, processadas)
+                return {
+                    'ok': True, 'lote_id': lote_id,
+                    'linhas_avaliadas': len(ids),
+                    'atualizadas': resumo['resolvidos'] or 0,
+                    'ambiguas': resumo['ambiguos'] or 0,
+                    'erros': resumo['erros'] or 0,
+                    'publicado': False
+                }
+
+            # Não há pendentes. Nunca publicar lote com erros/ambiguidades.
+            totais = await conn.fetchrow('''
+                SELECT COUNT(*) AS total,
+                       COUNT(*) FILTER (WHERE status='RESOLVIDO') AS resolvidos,
+                       COUNT(*) FILTER (WHERE status='ERRO') AS erros,
+                       COUNT(*) FILTER (WHERE status='AMBIGUO') AS ambiguos,
+                       COUNT(*) FILTER (WHERE status='PENDENTE') AS pendentes,
+                       COUNT(*) FILTER (WHERE status NOT IN
+                           ('RESOLVIDO','ERRO','AMBIGUO','PENDENTE')
+                           OR status IS NULL) AS outros
+                FROM importacao_ha_staging WHERE lote_id=$1
+            ''', lote_id)
+            if not totais['total']:
+                raise HTTPException(status_code=409, detail='Lote sem registros; publicação bloqueada.')
+
+            if totais['erros'] or totais['ambiguos'] or totais['pendentes'] or totais['outros']:
+                await conn.execute('''
+                    UPDATE importacao_ha_lotes
+                    SET status='PROCESSADO_COM_ERRO', processadas=$2,
+                        processado_em=NOW()
+                    WHERE id=$1
+                ''', lote_id, totais['resolvidos'] + totais['erros'] + totais['ambiguos'])
+                return {
+                    'ok': True, 'lote_id': lote_id,
+                    'linhas_avaliadas': 0, 'atualizadas': 0,
+                    'ambiguas': totais['ambiguos'], 'erros': totais['erros'],
+                    'publicado': False,
+                    'mensagem': 'Publicação bloqueada: existem erros ou ambiguidades no lote.'
+                }
+
+            # Validação adicional: não publicar linhas sem vínculo válido.
+            invalidos = await conn.fetchval('''
+                SELECT COUNT(*)
+                FROM importacao_ha_staging s
+                LEFT JOIN ofertas_programas o ON o.codigo=s.cod_oferta_resolvido
+                WHERE s.lote_id=$1 AND
+                    (s.cod_oferta_resolvido IS NULL OR s.valor IS NULL
+                     OR s.ano IS DISTINCT FROM o.ano
+                     OR s.cr IS DISTINCT FROM o.cr
+                     OR s.cod_uo IS DISTINCT FROM o.cod_uo
+                     OR s.cod_programa IS DISTINCT FROM o.cod_programa
+                     OR s.cod_modalidade IS DISTINCT FROM o.cod_modalidade)
+            ''', lote_id)
+            if invalidos:
+                raise HTTPException(status_code=409, detail=f'{invalidos} registro(s) com vínculo ou valor inválido. Publicação bloqueada.')
+
+            # Identificar as competências contempladas pelo arquivo.
+            meses_rows = await conn.fetch('''
+                SELECT DISTINCT mes
+                FROM importacao_ha_staging
+                WHERE lote_id = $1
+                ORDER BY mes
+            ''', lote_id)
+
+            meses_importados = [r['mes'] for r in meses_rows]
+
+            if not meses_importados:
+                raise HTTPException(
+                    status_code=409,
+                    detail='Lote sem competências válidas.'
+                )
+
+            if any(
+                mes is None or not 1 <= mes <= 12
+                for mes in meses_importados
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail='Lote contém competências inválidas.'
+                )
+
+            ultimo_mes = max(meses_importados)
+            meses_esperados = list(range(1, ultimo_mes + 1))
+
+            if meses_importados != meses_esperados:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        'O arquivo de hora-aluno deve conter '
+                        'todas as competências de janeiro até '
+                        'o último mês importado.'
+                    )
+                )
+
+            # Total esperado de horas-aluno do arquivo.
+            total_staging = await conn.fetchval('''
+                SELECT COALESCE(SUM(valor), 0)
+                FROM importacao_ha_staging
+                WHERE lote_id = $1
+            ''', lote_id)
+
+            # Substituição exclusiva de hora-aluno no período.
+            # Preservar matrículas, receita, despesa e meses posteriores.
+            await conn.execute('''
+                UPDATE realizado_programas
                 SET ha_real = NULL
-                WHERE rp.ano IN (
-                    SELECT DISTINCT ano
+                WHERE ano = $1
+                    AND mes BETWEEN 1 AND $2
+            ''', ano, ultimo_mes)
+            await conn.execute('''
+                INSERT INTO realizado_programas (
+                    cod_oferta, ano, mes, matriculas_real,
+                    ha_real, receita_real, despesa_real, cod_programa
+                )
+                SELECT cod_oferta_resolvido, ano, mes, 0,
+                       SUM(valor), 0, 0, MAX(cod_programa)
+                FROM importacao_ha_staging
+                WHERE lote_id=$1 AND status='RESOLVIDO'
+                GROUP BY cod_oferta_resolvido, ano, mes
+                ON CONFLICT (cod_oferta, ano, mes)
+                DO UPDATE SET
+                    ha_real=EXCLUDED.ha_real,
+                    cod_programa=COALESCE(realizado_programas.cod_programa,
+                                         EXCLUDED.cod_programa)
+            ''', lote_id)
+            # Reconciliação dos valores antes de confirmar a publicação.
+            reconciliacao = await conn.fetchrow('''
+                WITH esperado AS (
+                    SELECT
+                        cod_oferta_resolvido AS cod_oferta,
+                        ano,
+                        mes,
+                        SUM(valor) AS hora_aluno
                     FROM importacao_ha_staging
                     WHERE lote_id = $1
-                    AND ano IS NOT NULL
+                        AND status = 'RESOLVIDO'
+                    GROUP BY cod_oferta_resolvido, ano, mes
+                ),
+                realizado AS (
+                    SELECT
+                        cod_oferta,
+                        ano,
+                        mes,
+                        SUM(ha_real) AS hora_aluno
+                    FROM realizado_programas
+                    WHERE ano = $2
+                        AND mes BETWEEN 1 AND $3
+                        AND ha_real IS NOT NULL
+                    GROUP BY cod_oferta, ano, mes
+                ),
+                divergencias AS (
+                    SELECT
+                        e.hora_aluno AS esperado,
+                        r.hora_aluno AS realizado
+                    FROM esperado e
+                    FULL OUTER JOIN realizado r
+                        ON e.cod_oferta = r.cod_oferta
+                        AND e.ano = r.ano
+                        AND e.mes = r.mes
+                    WHERE e.hora_aluno IS DISTINCT FROM r.hora_aluno
                 )
-                """,
-                lote_id
-            )
+                SELECT
+                    (
+                        SELECT COALESCE(SUM(hora_aluno), 0)
+                        FROM esperado
+                    ) AS total_esperado,
+                    (
+                        SELECT COALESCE(SUM(hora_aluno), 0)
+                        FROM realizado
+                    ) AS total_realizado,
+                    (
+                        SELECT COUNT(*)
+                        FROM divergencias
+                    ) AS total_divergencias
+            ''', lote_id, ano, ultimo_mes)
 
-        if not ids:
-            processadas = await conn.fetchval(
-                """
-                SELECT COUNT(*)
-                FROM importacao_ha_staging
-                WHERE lote_id = $1
-                    AND status IN ('RESOLVIDO', 'AMBIGUO', 'ERRO')
-                """,
-                lote_id
-            )
+            total_esperado = reconciliacao['total_esperado']
+            total_realizado = reconciliacao['total_realizado']
+            total_divergencias = reconciliacao['total_divergencias']
 
-            erros_total = await conn.fetchval(
-                """
-                SELECT COUNT(*)
-                FROM importacao_ha_staging
-                WHERE lote_id = $1
-                    AND status = 'ERRO'
-                """,
-                lote_id
-            )
-
-            ambiguas_total = await conn.fetchval(
-                """
-                SELECT COUNT(*)
-                FROM importacao_ha_staging
-                WHERE lote_id = $1
-                    AND status = 'AMBIGUO'
-                """,
-                lote_id
-            )
-
-            status_final = "PROCESSADO"
-            if (erros_total or 0) > 0 or (ambiguas_total or 0) > 0:
-                status_final = "PROCESSADO_COM_ERRO"
-
-            await conn.execute(
-                """
+            if (
+                total_esperado != total_staging
+                or total_esperado != total_realizado
+                or total_divergencias > 0
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        'Publicação bloqueada por divergência '
+                        'na reconciliação de hora-aluno. '
+                        f'Total importado: {total_staging}. '
+                        f'Total esperado: {total_esperado}. '
+                        f'Total realizado: {total_realizado}. '
+                        f'Divergências por oferta e competência: '
+                        f'{total_divergencias}. '
+                        'Nenhuma alteração de hora-aluno '
+                        'deste lote foi publicada.'
+                    )
+                )
+            await conn.execute('''
                 UPDATE importacao_ha_lotes
-                SET status = $2,
-                    processadas = $3,
-                    processado_em = NOW()
-                WHERE id = $1
-                """,
-                lote_id,
-                status_final,
-                processadas
-            )
-
+                SET status='PROCESSADO', processadas=$2,
+                    processado_em=NOW()
+                WHERE id=$1
+            ''', lote_id, totais['resolvidos'])
             return {
-                "ok": True,
-                "lote_id": lote_id,
-                "linhas_avaliadas": 0,
-                "atualizadas": 0,
-                "ambiguas": 0,
-                "erros": 0
+                'ok': True,
+                'lote_id': lote_id,
+                'linhas_avaliadas': 0,
+                'atualizadas': 0,
+                'ambiguas': 0,
+                'erros': 0,
+                'publicado': True,
+                'status_lote': 'PROCESSADO',
+                'ano_referencia': int(ano),
+                'primeiro_mes': 1,
+                'ultimo_mes': int(ultimo_mes),
+                'meses_importados': meses_importados,
+                'total_registros': int(totais['total']),
+                'total_resolvidos': int(totais['resolvidos']),
+                'reconciliacao': {
+                    'validada': True,
+                    'total_esperado': total_esperado,
+                    'total_realizado': total_realizado,
+                    'diferenca': total_realizado - total_esperado,
+                    'divergencias': int(total_divergencias)
+                },
+                'mensagem': (
+                    'Horas-aluno publicadas integralmente '
+                    'e reconciliadas com sucesso.'
+                )
             }
-
-        # NÍVEL 1: ano + cr + cod_uo + cod_modalidade + cod_programa
-        await conn.execute(
-            """
-            WITH candidatos AS (
-                SELECT
-                    s.id AS staging_id,
-                    o.codigo AS cod_oferta,
-                    COUNT(*) OVER (PARTITION BY s.id) AS qtd
-                FROM importacao_ha_staging s
-                JOIN ofertas_programas o
-                    ON o.ano = s.ano
-                    AND o.cr = s.cr
-                    AND COALESCE(o.cod_uo, 0) = COALESCE(s.cod_uo, 0)
-                    AND COALESCE(o.cod_modalidade, 0) = COALESCE(s.cod_modalidade, 0)
-                    AND COALESCE(o.cod_programa, 0) = COALESCE(s.cod_programa, 0)
-                    AND COALESCE(o.cod_formato, 0) = COALESCE(s.cod_formato, 0)
-                WHERE s.id = ANY($1::bigint[])
-                    AND s.status = 'PENDENTE'
-            )
-            UPDATE importacao_ha_staging s
-            SET cod_oferta_resolvido = c.cod_oferta,
-                status = 'RESOLVIDO',
-                erro = NULL
-            FROM candidatos c
-            WHERE s.id = c.staging_id
-                AND c.qtd = 1
-            """,
-            ids
-        )
-
-        await conn.execute(
-            """
-            WITH candidatos AS (
-                SELECT
-                    s.id AS staging_id,
-                    o.codigo AS cod_oferta,
-                    COUNT(*) OVER (PARTITION BY s.id) AS qtd
-                FROM importacao_ha_staging s
-                JOIN ofertas_programas o
-                ON o.ano = s.ano
-                AND o.cr = s.cr
-                AND COALESCE(o.cod_uo, 0) = COALESCE(s.cod_uo, 0)
-                AND COALESCE(o.cod_modalidade, 0) = COALESCE(s.cod_modalidade, 0)
-                AND COALESCE(o.cod_programa, 0) = COALESCE(s.cod_programa, 0)
-                AND COALESCE(o.cod_formato, 0) = COALESCE(s.cod_formato, 0)
-                WHERE s.id = ANY($1::bigint[])
-                AND s.status = 'PENDENTE'
-            )
-            UPDATE importacao_ha_staging s
-            SET cod_oferta_resolvido = c.cod_oferta,
-                status = 'RESOLVIDO',
-                erro = NULL
-            FROM candidatos c
-            WHERE s.id = c.staging_id
-            AND c.qtd = 1
-            """,
-            ids
-        )
-
-        # ERRO: ainda pendente e sem match
-        await conn.execute(
-            """
-            UPDATE importacao_ha_staging
-            SET status = 'ERRO',
-                erro = 'Oferta não encontrada para ano, CR, UO, programa, modalidade e formato.'
-            WHERE id = ANY($1::bigint[])
-                AND status = 'PENDENTE'
-            """,
-            ids
-        )
-
-        # CONSOLIDA O BATCH ATUAL POR OFERTA EXATA
-        await conn.execute(
-            """
-            INSERT INTO realizado_programas (
-                cod_oferta,
-                ano,
-                mes,
-                matriculas_real,
-                ha_real,
-                receita_real,
-                despesa_real,
-                cod_programa
-            )
-            SELECT
-                cod_oferta_resolvido AS cod_oferta,
-                ano,
-                mes,
-                0,
-                SUM(valor) AS ha_total,
-                0,
-                0,
-                MAX(cod_programa) AS cod_programa
-            FROM importacao_ha_staging
-            WHERE id = ANY($1::bigint[])
-            AND status = 'RESOLVIDO'
-            AND cod_oferta_resolvido IS NOT NULL
-            GROUP BY cod_oferta_resolvido, ano, mes
-            ON CONFLICT (cod_oferta, ano, mes)
-            DO UPDATE SET
-                ha_real = COALESCE(realizado_programas.ha_real, 0) + COALESCE(EXCLUDED.ha_real, 0),
-                cod_programa = COALESCE(realizado_programas.cod_programa, EXCLUDED.cod_programa)
-            """,
-            ids
-        )
-
-        resumo = await conn.fetchrow(
-            """
-            SELECT
-                COUNT(*) FILTER (WHERE status = 'RESOLVIDO') AS resolvidos,
-                COUNT(*) FILTER (WHERE status = 'AMBIGUO') AS ambiguos,
-                COUNT(*) FILTER (WHERE status = 'ERRO') AS erros
-            FROM importacao_ha_staging
-            WHERE id = ANY($1::bigint[])
-            """,
-            ids
-        )
-
-        processadas = await conn.fetchval(
-            """
-            SELECT COUNT(*)
-            FROM importacao_ha_staging
-            WHERE lote_id = $1
-                AND status IN ('RESOLVIDO', 'AMBIGUO', 'ERRO')
-            """,
-            lote_id
-        )
-
-        await conn.execute(
-            """
-            UPDATE importacao_ha_lotes
-            SET status = 'PROCESSANDO',
-                processadas = $2,
-                processado_em = NULL
-            WHERE id = $1
-            """,
-            lote_id,
-            processadas
-        )
-
-        return {
-            "ok": True,
-            "lote_id": lote_id,
-            "linhas_avaliadas": len(ids),
-            "atualizadas": int(resumo["resolvidos"] or 0),
-            "ambiguas": int(resumo["ambiguos"] or 0),
-            "erros": int(resumo["erros"] or 0),
-        }
 
 @router.get("/sge_turmas/summary")
 async def sge_turmas_summary(
@@ -6224,6 +7944,7 @@ async def planejamento_uo(request: Request, ano: int = 2026):
 
     return [dict(r) for r in rows]
 
+
 @router.get("/planejamento/regioes")
 async def planejamento_regioes(
     request: Request,
@@ -6235,6 +7956,7 @@ async def planejamento_regioes(
     pool = request.app.state.pool
 
     async with pool.acquire() as conn:
+
         lote_id = await conn.fetchval(
             """
             SELECT id
@@ -6251,167 +7973,196 @@ async def planejamento_regioes(
             return []
 
         params = [lote_id]
-        filtro_regiao = ""
-        filtro_uo = ""
+        filtros = []
+
+        if regiao and regiao.strip():
+            params.append(regiao.strip().upper())
+            filtros.append(
+                f"UPPER(TRIM(r.nome)) = ${len(params)}"
+            )
 
         if subregioes:
-            ids = [int(x) for x in subregioes.split(",") if x.strip().isdigit()]
-            if ids:
-                filtro_regiao = f"""
-                AND UPPER(TRIM(ps.regiao)) IN (
-                    SELECT DISTINCT UPPER(TRIM(r.nome))
-                    FROM subregioes s
-                    JOIN regioes r
-                      ON r.codigo = s.codigo_regiao
-                    WHERE s.codigo = ANY(${len(params)+1}::int[])
+            ids_sub = [
+                int(x)
+                for x in subregioes.split(",")
+                if x.strip().isdigit()
+            ]
+
+            if ids_sub:
+                params.append(ids_sub)
+                filtros.append(
+                    f"s.codigo = ANY(${len(params)}::int[])"
                 )
-                """
-                params.append(ids)
 
         if uo and str(uo).strip().isdigit():
             params.append(int(uo))
+            filtros.append(
+                f"u.codigo = ${len(params)}"
+            )
 
-            filtro_uo = f"""
-            AND NULLIF(
-                regexp_replace(
-                    COALESCE(ps.cod_uo_raw, ''),
-                    '[^0-9]',
-                    '',
-                    'g'
-                ),
-                ''
-            )::int = ${len(params)}
-            """
+        filtro_sql = (
+            " AND " + " AND ".join(filtros)
+            if filtros else ""
+        )
 
         sql = f"""
-        WITH base AS (
+        WITH cr_classificacao AS (
             SELECT
-                UPPER(TRIM(ps.regiao)) AS regiao,
-                UPPER(TRIM(COALESCE(ps.financiamento_raw, ''))) AS financiamento,
+                TRIM(cp.cr) AS cr,
+                MIN(cp.cod_financiamento) AS cod_financiamento
+            FROM cr_planejamento cp
+            WHERE cp.cod_financiamento IS NOT NULL
+              AND NULLIF(TRIM(cp.cr), '') IS NOT NULL
+            GROUP BY TRIM(cp.cr)
+            HAVING COUNT(DISTINCT cp.cod_financiamento) = 1
+        ),
+
+        base AS (
+            SELECT
+                COALESCE(
+                    NULLIF(UPPER(TRIM(r.nome)), ''),
+                    'NÃO VINCULADA'
+                ) AS regiao,
+
                 UPPER(TRIM(COALESCE(ps.conta, ''))) AS conta,
-                COALESCE(ps.jan, 0) AS jan,
-                COALESCE(ps.fev, 0) AS fev,
-                COALESCE(ps.mar, 0) AS mar,
-                COALESCE(ps.abr, 0) AS abr,
-                COALESCE(ps.mai, 0) AS mai,
-                COALESCE(ps.jun, 0) AS jun,
-                COALESCE(ps.jul, 0) AS jul,
-                COALESCE(ps.ago, 0) AS ago,
-                COALESCE(ps.set_, 0) AS set_,
-                COALESCE(ps.out_, 0) AS out_,
-                COALESCE(ps.nov, 0) AS nov,
-                COALESCE(ps.dez, 0) AS dez
+
+                CASE
+                    WHEN cc.cod_financiamento = 1 THEN 'GR'
+                    WHEN cc.cod_financiamento = 2 THEN 'GNR'
+                    WHEN cc.cod_financiamento IN (3, 6, 7, 8)
+                        THEN 'PG'
+                    ELSE 'SEM_CLASSIFICACAO'
+                END AS financiamento,
+
+                COALESCE(ps.jan, 0) +
+                COALESCE(ps.fev, 0) +
+                COALESCE(ps.mar, 0) +
+                COALESCE(ps.abr, 0) +
+                COALESCE(ps.mai, 0) +
+                COALESCE(ps.jun, 0) +
+                COALESCE(ps.jul, 0) +
+                COALESCE(ps.ago, 0) +
+                COALESCE(ps.set_, 0) +
+                COALESCE(ps.out_, 0) +
+                COALESCE(ps.nov, 0) +
+                COALESCE(ps.dez, 0) AS valor
+
             FROM planejamento_staging ps
+
+            LEFT JOIN uo u
+                ON u.codigo = NULLIF(
+                    regexp_replace(
+                        COALESCE(ps.cod_uo_raw, ''),
+                        '[^0-9]',
+                        '',
+                        'g'
+                    ),
+                    ''
+                )::int
+
+            LEFT JOIN subregioes s
+                ON s.codigo = u.cod_subregiao
+
+            LEFT JOIN regioes r
+                ON r.codigo = s.codigo_regiao
+
+            LEFT JOIN cr_classificacao cc
+                ON cc.cr = TRIM(ps.cr_raw)
+
             WHERE ps.lote_id = $1
               AND ps.flag_valida = TRUE
               AND UPPER(TRIM(COALESCE(ps.tipo, ''))) = 'META'
-              {filtro_regiao}
-              {filtro_uo}
+              {filtro_sql}
         )
+
         SELECT
             regiao,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('MATRÍCULAS', 'MATRICULAS')
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS matriculas_total,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN ('MATRÍCULAS', 'MATRICULAS')
+            ), 0) AS matriculas_total,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO')
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS hora_aluno_total,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN (
+                    'HORA ALUNO',
+                    'HORA-ALUNO',
+                    'HORA_ALUNO'
+                )
+            ), 0) AS hora_aluno_total,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('RECEITAS CORRENTES', 'RECEITA', 'RECEITAS')
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS receita_total,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN (
+                    'RECEITAS CORRENTES',
+                    'RECEITA',
+                    'RECEITAS'
+                )
+            ), 0) AS receita_total,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('DESPESAS CORRENTES', 'DESPESA', 'DESPESAS')
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS despesa_total,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN (
+                    'DESPESAS CORRENTES',
+                    'DESPESA',
+                    'DESPESAS'
+                )
+            ), 0) AS despesa_total,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('MATRÍCULAS', 'MATRICULAS')
-                 AND financiamento = 'GRATUIDADE REGIMENTAL'
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS gr_matriculas,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN ('MATRÍCULAS', 'MATRICULAS')
+                  AND financiamento = 'GR'
+            ), 0) AS gr_matriculas,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO')
-                 AND financiamento = 'GRATUIDADE REGIMENTAL'
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS gr_hora_aluno,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN (
+                    'HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO'
+                )
+                  AND financiamento = 'GR'
+            ), 0) AS gr_hora_aluno,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('RECEITAS CORRENTES', 'RECEITA', 'RECEITAS')
-                 AND financiamento = 'GRATUIDADE REGIMENTAL'
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS gr_receita,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN (
+                    'RECEITAS CORRENTES', 'RECEITA', 'RECEITAS'
+                )
+                  AND financiamento = 'GR'
+            ), 0) AS gr_receita,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('MATRÍCULAS', 'MATRICULAS')
-                 AND financiamento IN ('GRATUIDADE NÃO REGIMENTAL', 'GRATUIDADE NAO REGIMENTAL', 'GRATUITO')
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS g_matriculas,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN ('MATRÍCULAS', 'MATRICULAS')
+                  AND financiamento = 'GNR'
+            ), 0) AS g_matriculas,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO')
-                 AND financiamento IN ('GRATUIDADE NÃO REGIMENTAL', 'GRATUIDADE NAO REGIMENTAL', 'GRATUITO')
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS g_hora_aluno,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN (
+                    'HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO'
+                )
+                  AND financiamento = 'GNR'
+            ), 0) AS g_hora_aluno,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('RECEITAS CORRENTES', 'RECEITA', 'RECEITAS')
-                 AND financiamento IN ('GRATUIDADE NÃO REGIMENTAL', 'GRATUIDADE NAO REGIMENTAL', 'GRATUITO')
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS g_receita,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN (
+                    'RECEITAS CORRENTES', 'RECEITA', 'RECEITAS'
+                )
+                  AND financiamento = 'GNR'
+            ), 0) AS g_receita,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('MATRÍCULAS', 'MATRICULAS')
-                 AND financiamento NOT IN (
-                    'GRATUIDADE REGIMENTAL',
-                    'GRATUIDADE NÃO REGIMENTAL',
-                    'GRATUIDADE NAO REGIMENTAL',
-                    'GRATUITO'
-                 )
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS p_matriculas,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN ('MATRÍCULAS', 'MATRICULAS')
+                  AND financiamento = 'PG'
+            ), 0) AS p_matriculas,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO')
-                 AND financiamento NOT IN (
-                    'GRATUIDADE REGIMENTAL',
-                    'GRATUIDADE NÃO REGIMENTAL',
-                    'GRATUIDADE NAO REGIMENTAL',
-                    'GRATUITO'
-                 )
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS p_hora_aluno,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN (
+                    'HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO'
+                )
+                  AND financiamento = 'PG'
+            ), 0) AS p_hora_aluno,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('RECEITAS CORRENTES', 'RECEITA', 'RECEITAS')
-                 AND financiamento NOT IN (
-                    'GRATUIDADE REGIMENTAL',
-                    'GRATUIDADE NÃO REGIMENTAL',
-                    'GRATUIDADE NAO REGIMENTAL',
-                    'GRATUITO'
-                 )
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS p_receita
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN (
+                    'RECEITAS CORRENTES', 'RECEITA', 'RECEITAS'
+                )
+                  AND financiamento = 'PG'
+            ), 0) AS p_receita
+
         FROM base
         GROUP BY regiao
         ORDER BY regiao
@@ -6420,25 +8171,38 @@ async def planejamento_regioes(
         rows = await conn.fetch(sql, *params)
 
     resultado = []
+
     for row in rows:
         d = dict(row)
+
         total_mat = float(d["matriculas_total"] or 0)
-        d["gr_matriculas_pct"] = round((float(d["gr_matriculas"] or 0) / total_mat) * 100, 2) if total_mat else 0
-        d["g_matriculas_pct"] = round((float(d["g_matriculas"] or 0) / total_mat) * 100, 2) if total_mat else 0
-        d["p_matriculas_pct"] = round((float(d["p_matriculas"] or 0) / total_mat) * 100, 2) if total_mat else 0
+
+        for grupo in ("gr", "g", "p"):
+            campo = f"{grupo}_matriculas"
+            valor = float(d[campo] or 0)
+
+            d[f"{grupo}_matriculas_pct"] = (
+                round(valor / total_mat * 100, 2)
+                if total_mat else 0
+            )
+
         resultado.append(d)
 
     return resultado
+
 
 @router.get("/planejamento/subregioes")
 async def planejamento_subregioes(
     request: Request,
     ano: int = 2026,
-    subregioes: str | None = None
+    subregioes: str | None = None,
+    regiao: str | None = None,
+    uo: str | None = None
 ):
     pool = request.app.state.pool
 
     async with pool.acquire() as conn:
+
         lote_id = await conn.fetchval(
             """
             SELECT id
@@ -6455,158 +8219,229 @@ async def planejamento_subregioes(
             return []
 
         params = [lote_id]
-        filtro_sub = ""
+        filtros = []
 
+        # FILTRO POR REGIÃO
+        if regiao and regiao.strip():
+            params.append(regiao.strip().upper())
+            filtros.append(
+                f"UPPER(TRIM(r.nome)) = ${len(params)}"
+            )
+
+        # FILTRO POR SUB-REGIÕES
         if subregioes:
-            ids = [int(x) for x in subregioes.split(",") if x.strip().isdigit()]
-            if ids:
-                filtro_sub = f" AND s.codigo = ANY(${len(params)+1}::int[])"
-                params.append(ids)
+            ids_sub = [
+                int(x)
+                for x in subregioes.split(",")
+                if x.strip().isdigit()
+            ]
+
+            if ids_sub:
+                params.append(ids_sub)
+                filtros.append(
+                    f"s.codigo = ANY(${len(params)}::int[])"
+                )
+
+        # FILTRO POR UNIDADE OPERACIONAL
+        if uo and str(uo).strip().isdigit():
+            params.append(int(uo))
+            filtros.append(
+                f"u.codigo = ${len(params)}"
+            )
+
+        filtro_sql = (
+            " AND " + " AND ".join(filtros)
+            if filtros else ""
+        )
 
         sql = f"""
-        WITH base AS (
+        WITH cr_classificacao AS (
+
             SELECT
-                UPPER(TRIM(ps.subregiao)) AS subregiao,
-                UPPER(TRIM(COALESCE(ps.financiamento_raw, ''))) AS financiamento,
+                TRIM(cp.cr) AS cr,
+                MIN(cp.cod_financiamento) AS cod_financiamento
+
+            FROM cr_planejamento cp
+
+            WHERE cp.cod_financiamento IS NOT NULL
+              AND NULLIF(TRIM(cp.cr), '') IS NOT NULL
+
+            GROUP BY TRIM(cp.cr)
+
+            HAVING COUNT(DISTINCT cp.cod_financiamento) = 1
+        ),
+
+        base AS (
+
+            SELECT
+
+                UPPER(TRIM(s.nome)) AS subregiao,
+
+                UPPER(TRIM(r.nome)) AS regiao,
+
                 UPPER(TRIM(COALESCE(ps.conta, ''))) AS conta,
-                COALESCE(ps.jan, 0) AS jan,
-                COALESCE(ps.fev, 0) AS fev,
-                COALESCE(ps.mar, 0) AS mar,
-                COALESCE(ps.abr, 0) AS abr,
-                COALESCE(ps.mai, 0) AS mai,
-                COALESCE(ps.jun, 0) AS jun,
-                COALESCE(ps.jul, 0) AS jul,
-                COALESCE(ps.ago, 0) AS ago,
-                COALESCE(ps.set_, 0) AS set_,
-                COALESCE(ps.out_, 0) AS out_,
-                COALESCE(ps.nov, 0) AS nov,
-                COALESCE(ps.dez, 0) AS dez
+
+                CASE
+                    WHEN cc.cod_financiamento = 1 THEN 'GR'
+                    WHEN cc.cod_financiamento = 2 THEN 'GNR'
+                    WHEN cc.cod_financiamento IN (3, 6, 7, 8)
+                        THEN 'PG'
+                    ELSE 'SEM_CLASSIFICACAO'
+                END AS financiamento,
+
+                COALESCE(ps.jan, 0) +
+                COALESCE(ps.fev, 0) +
+                COALESCE(ps.mar, 0) +
+                COALESCE(ps.abr, 0) +
+                COALESCE(ps.mai, 0) +
+                COALESCE(ps.jun, 0) +
+                COALESCE(ps.jul, 0) +
+                COALESCE(ps.ago, 0) +
+                COALESCE(ps.set_, 0) +
+                COALESCE(ps.out_, 0) +
+                COALESCE(ps.nov, 0) +
+                COALESCE(ps.dez, 0) AS valor
+
             FROM planejamento_staging ps
-            JOIN subregioes s
-              ON UPPER(TRIM(s.nome)) = UPPER(TRIM(ps.subregiao))
+
+            LEFT JOIN uo u
+                ON u.codigo = NULLIF(
+                    regexp_replace(
+                        COALESCE(ps.cod_uo_raw, ''),
+                        '[^0-9]',
+                        '',
+                        'g'
+                    ),
+                    ''
+                )::int
+
+            LEFT JOIN subregioes s
+                ON s.codigo = u.cod_subregiao
+
+            LEFT JOIN regioes r
+                ON r.codigo = s.codigo_regiao
+
+            LEFT JOIN cr_classificacao cc
+                ON cc.cr = TRIM(ps.cr_raw)
+
             WHERE ps.lote_id = $1
               AND ps.flag_valida = TRUE
               AND UPPER(TRIM(COALESCE(ps.tipo, ''))) = 'META'
-              {filtro_sub}
+              AND s.codigo IS NOT NULL
+
+              {filtro_sql}
         )
+
         SELECT
+
             subregiao,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('MATRÍCULAS', 'MATRICULAS')
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS matriculas_total,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN ('MATRÍCULAS', 'MATRICULAS')
+            ), 0) AS matriculas_total,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO')
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS hora_aluno_total,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN (
+                    'HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO'
+                )
+            ), 0) AS hora_aluno_total,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('RECEITAS CORRENTES', 'RECEITA', 'RECEITAS')
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS receita_total,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN (
+                    'RECEITAS CORRENTES', 'RECEITA', 'RECEITAS'
+                )
+            ), 0) AS receita_total,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('DESPESAS CORRENTES', 'DESPESA', 'DESPESAS')
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS despesa_total,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN (
+                    'DESPESAS CORRENTES', 'DESPESA', 'DESPESAS'
+                )
+            ), 0) AS despesa_total,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('MATRÍCULAS', 'MATRICULAS')
-                 AND financiamento = 'GRATUIDADE REGIMENTAL'
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS gr_matriculas,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN ('MATRÍCULAS', 'MATRICULAS')
+                  AND financiamento = 'GR'
+            ), 0) AS gr_matriculas,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO')
-                 AND financiamento = 'GRATUIDADE REGIMENTAL'
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS gr_hora_aluno,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN (
+                    'HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO'
+                )
+                  AND financiamento = 'GR'
+            ), 0) AS gr_hora_aluno,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('RECEITAS CORRENTES', 'RECEITA', 'RECEITAS')
-                 AND financiamento = 'GRATUIDADE REGIMENTAL'
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS gr_receita,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN (
+                    'RECEITAS CORRENTES', 'RECEITA', 'RECEITAS'
+                )
+                  AND financiamento = 'GR'
+            ), 0) AS gr_receita,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('MATRÍCULAS', 'MATRICULAS')
-                 AND financiamento IN ('GRATUIDADE NÃO REGIMENTAL', 'GRATUIDADE NAO REGIMENTAL', 'GRATUITO')
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS g_matriculas,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN ('MATRÍCULAS', 'MATRICULAS')
+                  AND financiamento = 'GNR'
+            ), 0) AS g_matriculas,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO')
-                 AND financiamento IN ('GRATUIDADE NÃO REGIMENTAL', 'GRATUIDADE NAO REGIMENTAL', 'GRATUITO')
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS g_hora_aluno,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN (
+                    'HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO'
+                )
+                  AND financiamento = 'GNR'
+            ), 0) AS g_hora_aluno,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('RECEITAS CORRENTES', 'RECEITA', 'RECEITAS')
-                 AND financiamento IN ('GRATUIDADE NÃO REGIMENTAL', 'GRATUIDADE NAO REGIMENTAL', 'GRATUITO')
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS g_receita,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN (
+                    'RECEITAS CORRENTES', 'RECEITA', 'RECEITAS'
+                )
+                  AND financiamento = 'GNR'
+            ), 0) AS g_receita,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('MATRÍCULAS', 'MATRICULAS')
-                 AND financiamento NOT IN (
-                    'GRATUIDADE REGIMENTAL',
-                    'GRATUIDADE NÃO REGIMENTAL',
-                    'GRATUIDADE NAO REGIMENTAL',
-                    'GRATUITO'
-                 )
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS p_matriculas,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN ('MATRÍCULAS', 'MATRICULAS')
+                  AND financiamento = 'PG'
+            ), 0) AS p_matriculas,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO')
-                 AND financiamento NOT IN (
-                    'GRATUIDADE REGIMENTAL',
-                    'GRATUIDADE NÃO REGIMENTAL',
-                    'GRATUIDADE NAO REGIMENTAL',
-                    'GRATUITO'
-                 )
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS p_hora_aluno,
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN (
+                    'HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO'
+                )
+                  AND financiamento = 'PG'
+            ), 0) AS p_hora_aluno,
 
-            COALESCE(SUM(CASE
-                WHEN conta IN ('RECEITAS CORRENTES', 'RECEITA', 'RECEITAS')
-                 AND financiamento NOT IN (
-                    'GRATUIDADE REGIMENTAL',
-                    'GRATUIDADE NÃO REGIMENTAL',
-                    'GRATUIDADE NAO REGIMENTAL',
-                    'GRATUITO'
-                 )
-                THEN (jan + fev + mar + abr + mai + jun + jul + ago + set_ + out_ + nov + dez)
-                ELSE 0
-            END), 0) AS p_receita
+            COALESCE(SUM(valor) FILTER (
+                WHERE conta IN (
+                    'RECEITAS CORRENTES', 'RECEITA', 'RECEITAS'
+                )
+                  AND financiamento = 'PG'
+            ), 0) AS p_receita
+
         FROM base
+
         GROUP BY subregiao
+
         ORDER BY subregiao
         """
 
         rows = await conn.fetch(sql, *params)
 
     resultado = []
+
     for row in rows:
+
         d = dict(row)
+
         total_mat = float(d["matriculas_total"] or 0)
-        d["gr_matriculas_pct"] = round((float(d["gr_matriculas"] or 0) / total_mat) * 100, 2) if total_mat else 0
-        d["g_matriculas_pct"] = round((float(d["g_matriculas"] or 0) / total_mat) * 100, 2) if total_mat else 0
-        d["p_matriculas_pct"] = round((float(d["p_matriculas"] or 0) / total_mat) * 100, 2) if total_mat else 0
+
+        for grupo in ("gr", "g", "p"):
+
+            campo = f"{grupo}_matriculas"
+            valor = float(d[campo] or 0)
+
+            d[f"{grupo}_matriculas_pct"] = (
+                round(valor / total_mat * 100, 2)
+                if total_mat else 0
+            )
+
         resultado.append(d)
 
     return resultado
@@ -6671,11 +8506,33 @@ async def planejamento_uos(
             filtro_sql = " AND " + " AND ".join(filtros)
 
         sql = f"""
-        WITH base AS (
+        WITH cr_classificacao AS (
+
+            SELECT
+                TRIM(cp.cr) AS cr,
+                MIN(cp.cod_financiamento) AS cod_financiamento
+
+            FROM cr_planejamento cp
+
+            WHERE cp.cod_financiamento IS NOT NULL
+            AND NULLIF(TRIM(cp.cr), '') IS NOT NULL
+
+            GROUP BY TRIM(cp.cr)
+
+            HAVING COUNT(DISTINCT cp.cod_financiamento) = 1
+
+        ),
+
+        base AS (
             SELECT
                 u.codigo AS cod_uo,
                 UPPER(TRIM(u.nome)) AS uo,
-                UPPER(TRIM(COALESCE(ps.financiamento_raw, ''))) AS financiamento,
+                CASE
+                    WHEN cc.cod_financiamento = 1 THEN 'GR'
+                    WHEN cc.cod_financiamento = 2 THEN 'GNR'
+                    WHEN cc.cod_financiamento IN (3, 6, 7, 8) THEN 'PG'
+                    ELSE 'SEM_CLASSIFICACAO'
+                END AS financiamento,
                 UPPER(TRIM(COALESCE(ps.conta, ''))) AS conta,
 
                 COALESCE(ps.jan, 0) AS jan,
@@ -6709,6 +8566,9 @@ async def planejamento_uos(
 
             LEFT JOIN regioes r
               ON r.codigo = s.codigo_regiao
+
+            LEFT JOIN cr_classificacao cc
+              ON cc.cr = TRIM(ps.cr_raw)
 
             WHERE ps.lote_id = $1
               AND ps.flag_valida = TRUE
@@ -6771,7 +8631,7 @@ async def planejamento_uos(
             COALESCE(SUM(
                 CASE
                     WHEN conta IN ('MATRÍCULAS', 'MATRICULAS')
-                     AND financiamento = 'GRATUIDADE REGIMENTAL'
+                     AND financiamento = 'GR'
                     THEN jan + fev + mar + abr + mai + jun +
                          jul + ago + set_ + out_ + nov + dez
                     ELSE 0
@@ -6785,7 +8645,7 @@ async def planejamento_uos(
                         'HORA-ALUNO',
                         'HORA_ALUNO'
                     )
-                     AND financiamento = 'GRATUIDADE REGIMENTAL'
+                     AND financiamento = 'GR'
                     THEN jan + fev + mar + abr + mai + jun +
                          jul + ago + set_ + out_ + nov + dez
                     ELSE 0
@@ -6799,7 +8659,7 @@ async def planejamento_uos(
                         'RECEITA',
                         'RECEITAS'
                     )
-                     AND financiamento = 'GRATUIDADE REGIMENTAL'
+                     AND financiamento = 'GR'
                     THEN jan + fev + mar + abr + mai + jun +
                          jul + ago + set_ + out_ + nov + dez
                     ELSE 0
@@ -6809,11 +8669,7 @@ async def planejamento_uos(
             COALESCE(SUM(
                 CASE
                     WHEN conta IN ('MATRÍCULAS', 'MATRICULAS')
-                     AND financiamento IN (
-                        'GRATUIDADE NÃO REGIMENTAL',
-                        'GRATUIDADE NAO REGIMENTAL',
-                        'GRATUITO'
-                     )
+                     AND financiamento = 'GNR'
                     THEN jan + fev + mar + abr + mai + jun +
                          jul + ago + set_ + out_ + nov + dez
                     ELSE 0
@@ -6827,11 +8683,7 @@ async def planejamento_uos(
                         'HORA-ALUNO',
                         'HORA_ALUNO'
                     )
-                     AND financiamento IN (
-                        'GRATUIDADE NÃO REGIMENTAL',
-                        'GRATUIDADE NAO REGIMENTAL',
-                        'GRATUITO'
-                     )
+                     AND financiamento = 'GNR'
                     THEN jan + fev + mar + abr + mai + jun +
                          jul + ago + set_ + out_ + nov + dez
                     ELSE 0
@@ -6845,11 +8697,7 @@ async def planejamento_uos(
                         'RECEITA',
                         'RECEITAS'
                     )
-                     AND financiamento IN (
-                        'GRATUIDADE NÃO REGIMENTAL',
-                        'GRATUIDADE NAO REGIMENTAL',
-                        'GRATUITO'
-                     )
+                     AND financiamento = 'GNR'
                     THEN jan + fev + mar + abr + mai + jun +
                          jul + ago + set_ + out_ + nov + dez
                     ELSE 0
@@ -6859,12 +8707,7 @@ async def planejamento_uos(
             COALESCE(SUM(
                 CASE
                     WHEN conta IN ('MATRÍCULAS', 'MATRICULAS')
-                     AND financiamento NOT IN (
-                        'GRATUIDADE REGIMENTAL',
-                        'GRATUIDADE NÃO REGIMENTAL',
-                        'GRATUIDADE NAO REGIMENTAL',
-                        'GRATUITO'
-                     )
+                     AND financiamento = 'PG'
                     THEN jan + fev + mar + abr + mai + jun +
                          jul + ago + set_ + out_ + nov + dez
                     ELSE 0
@@ -6878,12 +8721,7 @@ async def planejamento_uos(
                         'HORA-ALUNO',
                         'HORA_ALUNO'
                     )
-                     AND financiamento NOT IN (
-                        'GRATUIDADE REGIMENTAL',
-                        'GRATUIDADE NÃO REGIMENTAL',
-                        'GRATUIDADE NAO REGIMENTAL',
-                        'GRATUITO'
-                     )
+                     AND financiamento = 'PG'
                     THEN jan + fev + mar + abr + mai + jun +
                          jul + ago + set_ + out_ + nov + dez
                     ELSE 0
@@ -6897,12 +8735,7 @@ async def planejamento_uos(
                         'RECEITA',
                         'RECEITAS'
                     )
-                     AND financiamento NOT IN (
-                        'GRATUIDADE REGIMENTAL',
-                        'GRATUIDADE NÃO REGIMENTAL',
-                        'GRATUIDADE NAO REGIMENTAL',
-                        'GRATUITO'
-                     )
+                     AND financiamento = 'PG'
                     THEN jan + fev + mar + abr + mai + jun +
                          jul + ago + set_ + out_ + nov + dez
                     ELSE 0
@@ -6915,6 +8748,25 @@ async def planejamento_uos(
         """
 
         rows = await conn.fetch(sql, *params)
+
+        print("\n========== DEBUG PLANEJAMENTO UOS ==========")
+        print("LOTE:", lote_id)
+        print("TOTAL DE UOS:", len(rows))
+
+        if rows:
+            print("PRIMEIRA UO:", dict(rows[0]))
+
+            print(
+                "TOTAIS:",
+                {
+                    "matriculas": sum(float(r["matriculas_total"] or 0) for r in rows),
+                    "GR": sum(float(r["gr_matriculas"] or 0) for r in rows),
+                    "GNR": sum(float(r["g_matriculas"] or 0) for r in rows),
+                    "PG": sum(float(r["p_matriculas"] or 0) for r in rows),
+                }
+            )
+
+        print("============================================\n")
 
     resultado = []
 
@@ -7419,7 +9271,18 @@ async def programas_summary(
                 END
             ),0) AS receita_meta,
 
-            COALESCE(SUM(CASE WHEN UPPER(TRIM(ps.conta)) IN ('MATRÍCULAS', 'MATRICULAS') AND UPPER(TRIM(ps.financiamento_raw)) = 'GRATUIDADE REGIMENTAL'
+            COALESCE(SUM(CASE WHEN UPPER(TRIM(ps.conta)) IN ('MATRÍCULAS', 'MATRICULAS') AND COALESCE(
+                    NULLIF(UPPER(TRIM(ps.financiamento_raw)), ''),
+                    CASE
+                        WHEN cp_meta.cod_financiamento = 1
+                            THEN 'GRATUIDADE REGIMENTAL'
+                        WHEN cp_meta.cod_financiamento IN (2, 5)
+                            THEN 'GRATUIDADE NÃO REGIMENTAL'
+                        WHEN cp_meta.cod_financiamento IN (3, 6, 7, 8)
+                            THEN 'PAGO'
+                        ELSE NULL
+                    END
+                ) = 'GRATUIDADE REGIMENTAL'
                 THEN CASE WHEN 1 = ANY(${idx_mes}::int[]) THEN COALESCE(ps.jan,0) ELSE 0 END +
                     CASE WHEN 2 = ANY(${idx_mes}::int[]) THEN COALESCE(ps.fev,0) ELSE 0 END +
                     CASE WHEN 3 = ANY(${idx_mes}::int[]) THEN COALESCE(ps.mar,0) ELSE 0 END +
@@ -7434,7 +9297,18 @@ async def programas_summary(
                     CASE WHEN 12 = ANY(${idx_mes}::int[]) THEN COALESCE(ps.dez,0) ELSE 0 END
                 ELSE 0 END),0) AS meta_gr,
 
-            COALESCE(SUM(CASE WHEN UPPER(TRIM(ps.conta)) IN ('MATRÍCULAS', 'MATRICULAS') AND UPPER(TRIM(ps.financiamento_raw)) IN ('GRATUIDADE NÃO REGIMENTAL','GRATUITO')
+            COALESCE(SUM(CASE WHEN UPPER(TRIM(ps.conta)) IN ('MATRÍCULAS', 'MATRICULAS') AND COALESCE(
+                    NULLIF(UPPER(TRIM(ps.financiamento_raw)), ''),
+                    CASE
+                        WHEN cp_meta.cod_financiamento = 1
+                            THEN 'GRATUIDADE REGIMENTAL'
+                        WHEN cp_meta.cod_financiamento IN (2, 5)
+                            THEN 'GRATUIDADE NÃO REGIMENTAL'
+                        WHEN cp_meta.cod_financiamento IN (3, 6, 7, 8)
+                            THEN 'PAGO'
+                        ELSE NULL
+                    END
+                ) IN ('GRATUIDADE NÃO REGIMENTAL','GRATUITO')
                 THEN CASE WHEN 1 = ANY(${idx_mes}::int[]) THEN COALESCE(ps.jan,0) ELSE 0 END +
                     CASE WHEN 2 = ANY(${idx_mes}::int[]) THEN COALESCE(ps.fev,0) ELSE 0 END +
                     CASE WHEN 3 = ANY(${idx_mes}::int[]) THEN COALESCE(ps.mar,0) ELSE 0 END +
@@ -7449,7 +9323,18 @@ async def programas_summary(
                     CASE WHEN 12 = ANY(${idx_mes}::int[]) THEN COALESCE(ps.dez,0) ELSE 0 END
                 ELSE 0 END),0) AS meta_g,
 
-            COALESCE(SUM(CASE WHEN UPPER(TRIM(ps.conta)) IN ('MATRÍCULAS', 'MATRICULAS') AND UPPER(TRIM(ps.financiamento_raw)) IN ('PAGO POR PESSOA FÍSICA OU EMPRESA','PAGO','NOVO BRASIL + PRODUTIVO')
+            COALESCE(SUM(CASE WHEN UPPER(TRIM(ps.conta)) IN ('MATRÍCULAS', 'MATRICULAS') AND COALESCE(
+                    NULLIF(UPPER(TRIM(ps.financiamento_raw)), ''),
+                    CASE
+                        WHEN cp_meta.cod_financiamento = 1
+                            THEN 'GRATUIDADE REGIMENTAL'
+                        WHEN cp_meta.cod_financiamento IN (2, 5)
+                            THEN 'GRATUIDADE NÃO REGIMENTAL'
+                        WHEN cp_meta.cod_financiamento IN (3, 6, 7, 8)
+                            THEN 'PAGO'
+                        ELSE NULL
+                    END
+                ) IN ('PAGO POR PESSOA FÍSICA OU EMPRESA','PAGO','NOVO BRASIL + PRODUTIVO')
                 THEN CASE WHEN 1 = ANY(${idx_mes}::int[]) THEN COALESCE(ps.jan,0) ELSE 0 END +
                     CASE WHEN 2 = ANY(${idx_mes}::int[]) THEN COALESCE(ps.fev,0) ELSE 0 END +
                     CASE WHEN 3 = ANY(${idx_mes}::int[]) THEN COALESCE(ps.mar,0) ELSE 0 END +
@@ -7464,7 +9349,18 @@ async def programas_summary(
                     CASE WHEN 12 = ANY(${idx_mes}::int[]) THEN COALESCE(ps.dez,0) ELSE 0 END
                 ELSE 0 END),0) AS meta_p,
 
-            COALESCE(SUM(CASE WHEN UPPER(TRIM(ps.conta)) IN ('HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO') AND UPPER(TRIM(ps.financiamento_raw)) = 'GRATUIDADE REGIMENTAL'
+            COALESCE(SUM(CASE WHEN UPPER(TRIM(ps.conta)) IN ('HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO') AND COALESCE(
+                    NULLIF(UPPER(TRIM(ps.financiamento_raw)), ''),
+                    CASE
+                        WHEN cp_meta.cod_financiamento = 1
+                            THEN 'GRATUIDADE REGIMENTAL'
+                        WHEN cp_meta.cod_financiamento IN (2, 5)
+                            THEN 'GRATUIDADE NÃO REGIMENTAL'
+                        WHEN cp_meta.cod_financiamento IN (3, 6, 7, 8)
+                            THEN 'PAGO'
+                        ELSE NULL
+                    END
+                ) = 'GRATUIDADE REGIMENTAL'
                 THEN
                     CASE WHEN 1 = ANY(${idx_mes}::int[]) THEN COALESCE(ps.jan,0) ELSE 0 END +
                     CASE WHEN 2 = ANY(${idx_mes}::int[]) THEN COALESCE(ps.fev,0) ELSE 0 END +
@@ -7480,7 +9376,18 @@ async def programas_summary(
                     CASE WHEN 12 = ANY(${idx_mes}::int[]) THEN COALESCE(ps.dez,0) ELSE 0 END
                 ELSE 0 END),0) AS ha_meta_gr,
 
-            COALESCE(SUM(CASE WHEN UPPER(TRIM(ps.conta)) IN ('HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO') AND UPPER(TRIM(ps.financiamento_raw)) IN (
+            COALESCE(SUM(CASE WHEN UPPER(TRIM(ps.conta)) IN ('HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO') AND COALESCE(
+                    NULLIF(UPPER(TRIM(ps.financiamento_raw)), ''),
+                    CASE
+                        WHEN cp_meta.cod_financiamento = 1
+                            THEN 'GRATUIDADE REGIMENTAL'
+                        WHEN cp_meta.cod_financiamento IN (2, 5)
+                            THEN 'GRATUIDADE NÃO REGIMENTAL'
+                        WHEN cp_meta.cod_financiamento IN (3, 6, 7, 8)
+                            THEN 'PAGO'
+                        ELSE NULL
+                    END
+                ) IN (
     'GRATUIDADE NÃO REGIMENTAL',
     'GRATUITO'
 )
@@ -7499,7 +9406,18 @@ async def programas_summary(
                     CASE WHEN 12 = ANY(${idx_mes}::int[]) THEN COALESCE(ps.dez,0) ELSE 0 END
                 ELSE 0 END),0) AS ha_meta_g,
 
-            COALESCE(SUM(CASE WHEN UPPER(TRIM(ps.conta)) IN ('HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO') AND UPPER(TRIM(ps.financiamento_raw)) IN (
+            COALESCE(SUM(CASE WHEN UPPER(TRIM(ps.conta)) IN ('HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO') AND COALESCE(
+                    NULLIF(UPPER(TRIM(ps.financiamento_raw)), ''),
+                    CASE
+                        WHEN cp_meta.cod_financiamento = 1
+                            THEN 'GRATUIDADE REGIMENTAL'
+                        WHEN cp_meta.cod_financiamento IN (2, 5)
+                            THEN 'GRATUIDADE NÃO REGIMENTAL'
+                        WHEN cp_meta.cod_financiamento IN (3, 6, 7, 8)
+                            THEN 'PAGO'
+                        ELSE NULL
+                    END
+                ) IN (
     'PAGO POR PESSOA FÍSICA OU EMPRESA',
     'PAGO',
     'NOVO BRASIL + PRODUTIVO'
@@ -7520,6 +9438,8 @@ async def programas_summary(
                 ELSE 0 END),0) AS ha_meta_p
 
         FROM planejamento_staging ps
+        LEFT JOIN cr_planejamento cp_meta
+            ON TRIM(cp_meta.cr) = TRIM(ps.cr_raw)
         WHERE ps.lote_id = (
             SELECT id
             FROM planejamento_import_lotes
@@ -7594,7 +9514,7 @@ async def programas_summary(
     matriculas_financiamento AS (
         SELECT
             COALESCE(SUM(CASE
-                WHEN cc.cod_financiamento IN (1, 6)
+                WHEN cc.cod_financiamento = 1
                 THEN ms.valor
                 ELSE 0
             END), 0) AS matriculas_gr,
@@ -7606,7 +9526,7 @@ async def programas_summary(
             END), 0) AS matriculas_g,
 
             COALESCE(SUM(CASE
-                WHEN cc.cod_financiamento NOT IN (1, 2, 6)
+                WHEN cc.cod_financiamento NOT IN (1, 2)
                 THEN ms.valor
                 ELSE 0
             END), 0) AS matriculas_p
@@ -7629,7 +9549,7 @@ async def programas_summary(
     ha_financiamento AS (
         SELECT
             COALESCE(SUM(CASE
-                WHEN cc.cod_financiamento IN (1, 6)
+                WHEN cc.cod_financiamento = 1
                 THEN hs.valor
                 ELSE 0
             END), 0) AS ha_gr,
@@ -7641,7 +9561,7 @@ async def programas_summary(
             END), 0) AS ha_g,
 
             COALESCE(SUM(CASE
-                WHEN cc.cod_financiamento NOT IN (1, 2, 6)
+                WHEN cc.cod_financiamento NOT IN (1, 2)
                 THEN hs.valor
                 ELSE 0
             END), 0) AS ha_p
@@ -8062,7 +9982,39 @@ async def programas_tabela(
         where_extra = " AND " + " AND ".join(filtros)
 
     sql = f"""
-    WITH base AS (
+    WITH cr_classificacao AS (
+        SELECT
+            NULLIF(
+                regexp_replace(
+                    TRIM(cp.cr),
+                    '[^0-9]',
+                    '',
+                    'g'
+                ),
+                ''
+            ) AS cr_norm,
+
+            MIN(cp.cod_financiamento) AS cod_financiamento
+
+        FROM cr_planejamento cp
+
+        WHERE cp.cod_financiamento IS NOT NULL
+        AND NULLIF(
+            regexp_replace(
+                TRIM(cp.cr),
+                '[^0-9]',
+                '',
+                'g'
+            ),
+            ''
+        ) IS NOT NULL
+
+        GROUP BY 1
+
+        HAVING COUNT(DISTINCT cp.cod_financiamento) = 1
+    ),
+
+    base AS (
         SELECT
             CASE
                 WHEN UPPER(TRIM(ps.programa_raw)) IN (
@@ -8088,17 +10040,36 @@ async def programas_tabela(
                 ELSE UPPER(TRIM(ps.programa_raw))
             END AS programa,
 
-            UPPER(TRIM(COALESCE(ps.financiamento_raw, ''))) AS financiamento,
+            CASE
+                WHEN cc.cod_financiamento = 1 THEN 'GR'
+                WHEN cc.cod_financiamento = 2 THEN 'GNR'
+                WHEN cc.cod_financiamento IN (3, 6, 7, 8) THEN 'PG'
+                ELSE 'SEM_CLASSIFICACAO'
+            END AS financiamento,
             UPPER(TRIM(COALESCE(ps.conta, ''))) AS conta,
             COALESCE(ps.total, 0) AS total
 
         FROM planejamento_staging ps
+
         LEFT JOIN uo u
-          ON u.codigo_sge::text = ps.cod_uo_raw
+            ON u.codigo_sge::text = ps.cod_uo_raw
+
         LEFT JOIN subregioes s
-          ON s.codigo = u.cod_subregiao
+            ON s.codigo = u.cod_subregiao
+
         LEFT JOIN subregioes s_txt
-          ON UPPER(TRIM(s_txt.nome)) = UPPER(TRIM(ps.subregiao))
+            ON UPPER(TRIM(s_txt.nome)) = UPPER(TRIM(ps.subregiao))
+
+        LEFT JOIN cr_classificacao cc
+            ON cc.cr_norm = NULLIF(
+                regexp_replace(
+                    COALESCE(ps.cr_raw, ''),
+                    '[^0-9]',
+                    '',
+                    'g'
+                ),
+                ''
+            )
 
         WHERE ps.lote_id = (
             SELECT id
@@ -8134,37 +10105,37 @@ async def programas_tabela(
 
         COALESCE(SUM(CASE
             WHEN conta IN ('MATRÍCULAS', 'MATRICULAS')
-             AND financiamento = 'GRATUIDADE REGIMENTAL'
+             AND financiamento = 'GR'
             THEN total ELSE 0
         END), 0) AS gr_matriculas,
 
         COALESCE(SUM(CASE
             WHEN conta IN ('HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO')
-             AND financiamento = 'GRATUIDADE REGIMENTAL'
+             AND financiamento = 'GR'
             THEN total ELSE 0
         END), 0) AS gr_hora_aluno,
 
         COALESCE(SUM(CASE
             WHEN conta IN ('MATRÍCULAS', 'MATRICULAS')
-             AND financiamento IN ('GRATUIDADE NÃO REGIMENTAL','GRATUIDADE NAO REGIMENTAL','GRATUITO')
+             AND financiamento IN ('GNR')
             THEN total ELSE 0
         END), 0) AS g_matriculas,
 
         COALESCE(SUM(CASE
             WHEN conta IN ('HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO')
-             AND financiamento IN ('GRATUIDADE NÃO REGIMENTAL','GRATUIDADE NAO REGIMENTAL','GRATUITO')
+             AND financiamento IN ('GNR')
             THEN total ELSE 0
         END), 0) AS g_hora_aluno,
 
         COALESCE(SUM(CASE
             WHEN conta IN ('MATRÍCULAS', 'MATRICULAS')
-             AND financiamento NOT IN ('GRATUIDADE REGIMENTAL','GRATUIDADE NÃO REGIMENTAL','GRATUIDADE NAO REGIMENTAL','GRATUITO')
+             AND financiamento = 'PG'
             THEN total ELSE 0
         END), 0) AS p_matriculas,
 
         COALESCE(SUM(CASE
             WHEN conta IN ('HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO')
-             AND financiamento NOT IN ('GRATUIDADE REGIMENTAL','GRATUIDADE NÃO REGIMENTAL','GRATUIDADE NAO REGIMENTAL','GRATUITO')
+             AND financiamento = 'PG'
             THEN total ELSE 0
         END), 0) AS p_hora_aluno
 
@@ -15939,14 +17910,132 @@ async def processar_lote_matriculas(request: Request, lote_id: int):
                     registros
                 )
 
-            await conn.execute(
+            # ---------------------------------------------
+            # RECONCILIACAO DOS TOTAIS ANTES DO COMMIT
+            # ---------------------------------------------
+
+            totais_origem = await conn.fetchrow(
                 """
-                UPDATE sge_import_lotes
-                SET status_processamento = 'processado',
-                    data_processamento = CURRENT_TIMESTAMP
-                WHERE id = $1
+                SELECT
+                    COALESCE(SUM(
+                        CASE
+                            WHEN UPPER(TRIM(conta)) IN
+                                ('MATRÍCULAS', 'MATRICULAS')
+                            THEN
+                                COALESCE(jan, 0) +
+                                COALESCE(fev, 0) +
+                                COALESCE(mar, 0) +
+                                COALESCE(abr, 0) +
+                                COALESCE(mai, 0) +
+                                COALESCE(jun, 0) +
+                                COALESCE(jul, 0) +
+                                COALESCE(ago, 0) +
+                                COALESCE(set_, 0) +
+                                COALESCE(out_, 0) +
+                                COALESCE(nov, 0) +
+                                COALESCE(dez, 0)
+                            ELSE 0
+                        END
+                    ), 0) AS matriculas,
+
+                    COALESCE(SUM(
+                        CASE
+                            WHEN UPPER(TRIM(conta)) IN
+                                ('HORA ALUNO', 'HORA-ALUNO', 'HORA_ALUNO')
+                            THEN
+                                COALESCE(jan, 0) +
+                                COALESCE(fev, 0) +
+                                COALESCE(mar, 0) +
+                                COALESCE(abr, 0) +
+                                COALESCE(mai, 0) +
+                                COALESCE(jun, 0) +
+                                COALESCE(jul, 0) +
+                                COALESCE(ago, 0) +
+                                COALESCE(set_, 0) +
+                                COALESCE(out_, 0) +
+                                COALESCE(nov, 0) +
+                                COALESCE(dez, 0)
+                            ELSE 0
+                        END
+                    ), 0) AS horas_aluno,
+
+                    COALESCE(SUM(
+                        CASE
+                            WHEN UPPER(TRIM(conta)) IN
+                                ('RECEITAS CORRENTES', 'RECEITA', 'RECEITAS')
+                            THEN
+                                COALESCE(jan, 0) +
+                                COALESCE(fev, 0) +
+                                COALESCE(mar, 0) +
+                                COALESCE(abr, 0) +
+                                COALESCE(mai, 0) +
+                                COALESCE(jun, 0) +
+                                COALESCE(jul, 0) +
+                                COALESCE(ago, 0) +
+                                COALESCE(set_, 0) +
+                                COALESCE(out_, 0) +
+                                COALESCE(nov, 0) +
+                                COALESCE(dez, 0)
+                            ELSE 0
+                        END
+                    ), 0) AS receita
+
+                FROM planejamento_staging
+                WHERE lote_id = $1
+                  AND flag_valida = TRUE
+                  AND UPPER(TRIM(tipo)) = 'META'
                 """,
                 lote_id
+            )
+
+            totais_destino = await conn.fetchrow(
+                """
+                SELECT
+                    COALESCE(SUM(matriculas_meta), 0) AS matriculas,
+                    COALESCE(SUM(ha_meta), 0) AS horas_aluno,
+                    COALESCE(SUM(receita_meta), 0) AS receita
+                FROM meta_programas
+                WHERE ano = $1
+                """,
+                ano_ref
+            )
+
+            indicadores = (
+                "matriculas",
+                "horas_aluno",
+                "receita"
+            )
+
+            divergencias = {}
+
+            for indicador in indicadores:
+                origem = Decimal(str(totais_origem[indicador]))
+                destino = Decimal(str(totais_destino[indicador]))
+
+                if origem != destino:
+                    divergencias[indicador] = {
+                        "origem": str(origem),
+                        "destino": str(destino),
+                        "diferenca": str(destino - origem)
+                    }
+
+            if divergencias:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "mensagem": (
+                            "Processamento cancelado: "
+                            "divergência entre os totais do "
+                            "staging e os valores publicados."
+                        ),
+                        "divergencias": divergencias
+                    }
+                )
+
+            print(
+                "✅ Reconciliação concluída: "
+                "matrículas, horas-aluno e receita conferem.",
+                flush=True
             )
 
             anos_lote = await conn.fetch(
@@ -17473,11 +19562,32 @@ async def performance_subregioes_detalhe(
                 s.codigo AS cod_subregiao,
                 s.nome AS subregiao
             FROM planejamento_staging ps
+            LEFT JOIN uo u_plan
+              ON u_plan.codigo = CASE
+                  WHEN NULLIF(
+                      regexp_replace(
+                          COALESCE(ps.cod_uo_raw, ''),
+                          '[^0-9]', '', 'g'
+                      ), ''
+                  ) ~ '^[0-9]{{1,9}}$'
+                  THEN regexp_replace(
+                      ps.cod_uo_raw, '[^0-9]', '', 'g'
+                  )::int
+                  ELSE NULL
+              END
             JOIN subregioes s
-              ON UPPER(TRIM(s.nome)) = UPPER(TRIM(ps.subregiao))
+              ON s.codigo = COALESCE(
+                  (
+                      SELECT sn.codigo
+                      FROM subregioes sn
+                      WHERE UPPER(TRIM(sn.nome)) =
+                            UPPER(TRIM(ps.subregiao))
+                      LIMIT 1
+                  ),
+                  u_plan.cod_subregiao
+              )
             WHERE ps.lote_id = $1
               AND ps.flag_valida = TRUE
-              AND COALESCE(TRIM(ps.subregiao), '') <> ''
               {filtro_plan}
         ),
 
@@ -17523,8 +19633,30 @@ async def performance_subregioes_detalhe(
                 COALESCE(ps.nov, 0) AS m11,
                 COALESCE(ps.dez, 0) AS m12
             FROM planejamento_staging ps
+            LEFT JOIN uo u_plan
+              ON u_plan.codigo = CASE
+                  WHEN NULLIF(
+                      regexp_replace(
+                          COALESCE(ps.cod_uo_raw, ''),
+                          '[^0-9]', '', 'g'
+                      ), ''
+                  ) ~ '^[0-9]{{1,9}}$'
+                  THEN regexp_replace(
+                      ps.cod_uo_raw, '[^0-9]', '', 'g'
+                  )::int
+                  ELSE NULL
+              END
             JOIN subregioes s
-              ON UPPER(TRIM(s.nome)) = UPPER(TRIM(ps.subregiao))
+              ON s.codigo = COALESCE(
+                  (
+                      SELECT sn.codigo
+                      FROM subregioes sn
+                      WHERE UPPER(TRIM(sn.nome)) =
+                            UPPER(TRIM(ps.subregiao))
+                      LIMIT 1
+                  ),
+                  u_plan.cod_subregiao
+              )
             WHERE ps.lote_id = $1
               AND ps.flag_valida = TRUE
               {filtro_plan}
